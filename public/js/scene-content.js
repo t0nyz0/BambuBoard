@@ -3,6 +3,27 @@
   const imageIds = ['image_source', 'image_source_v2'];
   const textIds = ['text_ft2_source', 'text_gdiplus', 'text_gdiplus_v2'];
 
+  function isScene(source) {
+    return source?.id === 'scene' || source?.id === 'group';
+  }
+
+  function collectionSources(collection) {
+    const groups = Array.isArray(collection.groups) ? collection.groups : [];
+    const sources = Array.isArray(collection.sources) ? collection.sources : [];
+    return new Map([...groups, ...sources].filter(source => typeof source?.name === 'string').map(source => [source.name, source]));
+  }
+
+  function customSceneSize(source) {
+    if (source?.id !== 'group' && !source?.settings?.custom_size) return null;
+    const w = source.settings?.cx || source.settings?.width;
+    const h = source.settings?.cy || source.settings?.height;
+    return Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0 ? { w, h } : null;
+  }
+
+  function canNest(source, ancestors) {
+    return ancestors.size < 32 && !ancestors.has(source);
+  }
+
   function looksLikeImageUrl(url) {
     if (!url) return false;
     const path = url.split(/[?#]/)[0].toLowerCase();
@@ -45,5 +66,5 @@
     return text;
   }
 
-  window.BBSceneContent = { looksLikeImageUrl, isImage, imageAnchorSupported, renderImage, renderText, isText: source => textIds.includes(source?.id) };
+  window.BBSceneContent = { isScene, collectionSources, customSceneSize, canNest, looksLikeImageUrl, isImage, imageAnchorSupported, renderImage, renderText, isText: source => textIds.includes(source?.id) };
 })();

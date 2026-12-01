@@ -4,16 +4,20 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { fetchPlateGcode, extractPlateGcode, GcodeError, LIMITS, describe } = require('../services/printerFiles');
 const { toolpathMiB } = require('../../public/js/gcode-limits');
+const { reading } = require('../../public/widgets/_telemetry');
 
 function excludesDiagnostic(code) {
-  return code === 'JOB_CHANGED' || code === 'JOB_PENDING' || code === 'CALIBRATING';
+  return ['JOB_CHANGED', 'JOB_PENDING', 'CALIBRATING', 'TELEMETRY_UNAVAILABLE'].includes(code);
 }
 
-function buildGcodeRouter({ getConfig, paths, fetchGcode = fetchPlateGcode, log = message => console.warn(message), now = Date.now }) {
+function buildGcodeRouter({ getConfig, getTelemetryConnection, paths, fetchGcode = fetchPlateGcode, log = message => console.warn(message), now = Date.now }) {
   const router = express.Router();
   const cacheDir = path.join(paths.data, 'gcode-cache');
   const diagnosticPath = path.join(paths.data, 'gcode-diagnostics.json');
   const failures = new Map();
+  const commits = new Map();
+  const manualCommits = new Map();
+  let lastManualPublication = null;
   let active = null, latest = null, diagnosticQueue = Promise.resolve();
   let previous = null, legacyGeneration = randomUUID();
 
@@ -34,9 +38,17 @@ function buildGcodeRouter({ getConfig, paths, fetchGcode = fetchPlateGcode, log 
   }
   async function context(req) {
     const priorTransfer = active;
-    let print;
-    try { print = JSON.parse(await fs.readFile(path.join(paths.data, 'data.json'), 'utf8')).print || {}; }
-    catch (_) { throw new GcodeError('TELEMETRY_UNAVAILABLE', 'Printer telemetry is unavailable. Check the printer connection in Setup.', { status: 503, retryable: true, stage: 'telemetry' }); }
+    let snapshot;
+    try { snapshot = JSON.parse(await fs.readFile(path.join(paths.data, 'data.json'), 'utf8')); }
+    catch (_) { /* No current telemetry. */ }
+    const { print } = reading(snapshot, { connection: getTelemetryConnection?.(), now: now() });
+    if (!print) {
+      if (priorTransfer && active === priorTransfer) {
+        active = null;
+        priorTransfer.controller.abort();
+      }
+      throw new GcodeError('TELEMETRY_UNAVAILABLE', 'Waiting for fresh printer telemetry. Check the printer connection in Setup.', { status: 503, retryable: true, stage: 'telemetry' });
+    }
     const job = describe(print);
     if (job.calibration) {
       // A direct request can outlive the browser's cancellation and arrive
@@ -66,22 +78,40 @@ function buildGcodeRouter({ getConfig, paths, fetchGcode = fetchPlateGcode, log 
     return { job, printer, key, cachePath: path.join(cacheDir, key + '.gcode') };
   }
   async function stillCurrent(ctx, signal) {
-    if (signal?.aborted) throw new GcodeError('JOB_CHANGED', 'This download was superseded by a newer print or manual file.', { status: 409, retryable: true });
+    const checkAbort = () => {
+      if (signal?.aborted) throw new GcodeError('JOB_CHANGED', 'This download was superseded by a newer print or manual file.', { status: 409, retryable: true });
+    };
+    checkAbort();
     const current = await context({ query: { job: ctx.job.key } });
+    checkAbort();
     if (current.key !== ctx.key) throw new GcodeError('JOB_CHANGED', 'Printer settings or the print changed during download.', { status: 409, retryable: true });
   }
-  async function saveCache(ctx, data, signal) {
-    await stillCurrent(ctx, signal);
-    await fs.mkdir(cacheDir, { recursive: true });
-    const temp = ctx.cachePath + '.' + randomUUID() + '.tmp';
-    try {
-      await fs.writeFile(temp, data);
+  async function saveCache(ctx, data, signal, manual = false) {
+    // An atomic rename already submitted to the filesystem can still finish
+    // after cancellation. Let the manual upload commit after that rename.
+    const commit = (commits.get(ctx.key) || Promise.resolve()).catch(() => {}).then(async () => {
       await stillCurrent(ctx, signal);
-      await fs.rename(temp, ctx.cachePath);
-    } finally { await fs.unlink(temp).catch(() => {}); }
-    const files = await fs.readdir(cacheDir);
-    const entries = await Promise.all(files.filter(name => name.endsWith('.gcode')).map(async name => ({ name, time: (await fs.stat(path.join(cacheDir, name)).catch(() => ({ mtimeMs: 0 }))).mtimeMs })));
-    await Promise.all(entries.sort((a, b) => b.time - a.time).slice(5).map(entry => fs.unlink(path.join(cacheDir, entry.name)).catch(() => {})));
+      await fs.mkdir(cacheDir, { recursive: true });
+      const temp = ctx.cachePath + '.' + randomUUID() + '.tmp';
+      try {
+        await fs.writeFile(temp, data);
+        await stillCurrent(ctx, signal);
+        await fs.rename(temp, ctx.cachePath);
+      } finally { await fs.unlink(temp).catch(() => {}); }
+      await stillCurrent(ctx, signal);
+      const files = await fs.readdir(cacheDir);
+      const entries = await Promise.all(files.filter(name => name.endsWith('.gcode')).map(async name => ({ name, time: (await fs.stat(path.join(cacheDir, name)).catch(() => ({ mtimeMs: 0 }))).mtimeMs })));
+      await Promise.all(entries.sort((a, b) => b.time - a.time).slice(5).map(entry => fs.unlink(path.join(cacheDir, entry.name)).catch(() => {})));
+      if (manual) lastManualPublication = { key: ctx.key };
+    });
+    commits.set(ctx.key, commit);
+    if (manual) manualCommits.set(ctx.key, commit);
+    try {
+      await commit;
+    } finally {
+      if (commits.get(ctx.key) === commit) commits.delete(ctx.key);
+      if (manualCommits.get(ctx.key) === commit) manualCommits.delete(ctx.key);
+    }
   }
   function send(res, ctx, data) {
     res.set({ 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': String(data.length), 'Cache-Control': 'no-store', 'X-Gcode-Job': encodeURIComponent(ctx.job.key) });
@@ -156,7 +186,7 @@ function buildGcodeRouter({ getConfig, paths, fetchGcode = fetchPlateGcode, log 
     try {
       const data = await work.promise;
       if (res.destroyed) return;
-      await stillCurrent(ctx);
+      await stillCurrent(ctx, work.controller.signal);
       if (!res.destroyed) send(res, ctx, data);
     } finally {
       res.removeListener('close', release);
@@ -181,11 +211,28 @@ function buildGcodeRouter({ getConfig, paths, fetchGcode = fetchPlateGcode, log 
   });
   router.get('/current', async (req, res) => {
     let ctx;
+    const manualAtRequestStart = lastManualPublication;
     try {
       ctx = await context(req);
-      if (req.query.nocache !== '1') {
-        try { const data = await fs.readFile(ctx.cachePath); if (data.length && data.length <= LIMITS.gcode) { await stillCurrent(ctx); return send(res, ctx, data); } } catch (err) { if (err instanceof GcodeError) throw err; }
+      let cached;
+      while (!res.destroyed) {
+        const publication = lastManualPublication;
+        const manual = manualCommits.get(ctx.key);
+        if (manual) {
+          await manual.catch(() => {});
+          continue;
+        }
+        // A manual upload that arrived after this request wins over an old
+        // cache read, including a request that originally bypassed the cache.
+        if (req.query.nocache !== '1' || (publication !== manualAtRequestStart && publication?.key === ctx.key)) {
+          try { cached = await fs.readFile(ctx.cachePath); } catch (_) { /* Cache miss. */ }
+        }
+        await stillCurrent(ctx);
+        if (!manualCommits.has(ctx.key) && lastManualPublication === publication) break;
+        cached = undefined;
       }
+      if (res.destroyed) return;
+      if (cached?.length && cached.length <= LIMITS.gcode) return send(res, ctx, cached);
       if (!ctx.printer.url || !ctx.printer.accessCode || ctx.printer.accessCode === 'FILL_THIS_OUT') throw new GcodeError('PRINTER_NOT_CONFIGURED', 'Set the printer address and LAN access code in Setup.', { status: 422, stage: 'connect' });
       if (active && active.key === ctx.key) return await serveDownload(res, ctx, active);
       const recent = failures.get(ctx.key);
@@ -221,7 +268,7 @@ function buildGcodeRouter({ getConfig, paths, fetchGcode = fetchPlateGcode, log 
         onEvent: event => { if (event.result !== 'progress') report.events.push(event); } });
       await stillCurrent(ctx, signal);
       if (active?.key === ctx.key) { active.controller.abort(); active = null; }
-      await saveCache(ctx, data, signal);
+      await saveCache(ctx, data, signal, true);
       failures.delete(ctx.key); Object.assign(report, { result: 'ok', bytes: data.length, durationMs: now() - started }); record(report);
       if (!res.destroyed) send(res, ctx, data);
     } catch (err) {

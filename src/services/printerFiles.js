@@ -340,12 +340,12 @@ async function fetchPlateGcode(options) {
           try { files = await client.list(dir || '/'); }
           catch (err) { const failure = transportError(err, stage); event({ result: 'failed', directory: dir || '/', code: failure.code }); if (failure.code === 'FILE_NOT_FOUND') continue; throw failure; }
           const targets = new Set([...plan.names].map(normalized));
-          const matches = files.filter(f => f.isFile && /\.(?:3mf|gcode)$/i.test(f.name) && targets.has(normalized(f.name)) && safePath(f.name) && !f.name.includes('/'));
-          event({ result: 'ok', directory: dir || '/', entries: files.length, matches: matches.length });
-          if (matches.length > 3) throw new GcodeError('FILE_AMBIGUOUS', 'Several printer files match this job. Load the exact sliced file manually.', { stage });
-          for (const file of matches) {
-            const remote = `${dir}/${file.name}`;
-            if (!tried.has(remote)) { const result = await tryPath(remote); if (result) return result; }
+          const matches = new Set(files.filter(f => f.isFile && /\.(?:3mf|gcode)$/i.test(f.name) && targets.has(normalized(f.name)) && safePath(f.name) && !f.name.includes('/'))
+            .map(f => `${dir}/${f.name}`).filter(remote => !tried.has(remote)));
+          event({ result: 'ok', directory: dir || '/', entries: files.length, matches: matches.size });
+          if (matches.size > 1) throw new GcodeError('FILE_AMBIGUOUS', 'Several printer files match this job. Load the exact sliced file manually.', { stage });
+          for (const remote of matches) {
+            const result = await tryPath(remote); if (result) return result;
           }
         }
         if (extractionFailure) throw extractionFailure;

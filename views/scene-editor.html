@@ -41,6 +41,8 @@
     <div class="editor-toolbar">
       <div class="group editor-layout-source">
         <select aria-label="Load template or saved draft" id="loader" class="select input"></select>
+        <button id="retry-layouts-btn" class="btn btn-ghost" type="button" hidden>Retry loading layouts</button>
+        <span id="layout-load-status" class="text-dim" role="status" hidden></span>
       </div>
       <div id="edit-scene-field" class="group editor-scene-picker" hidden>
         <label for="scene-picker" class="text-dim">Scene to edit</label>
@@ -169,9 +171,10 @@
     </fieldset>
     <div id="cust-block" class="inspector-section" style="display:none">
       <h3>Appearance</h3>
+      <p id="shared-appearance-help" class="text-dim" hidden></p>
       <div class="inspector-grid">
-        <label class="field full" for="cust-title">Widget title<input id="cust-title" class="input" type="text" placeholder="Widget default"></label>
-        <label class="field" for="cust-theme">Widget theme<select id="cust-theme" class="select input">
+        <label id="widget-title-field" class="field full" for="cust-title">Widget title<input id="cust-title" class="input" type="text" placeholder="Widget default"></label>
+        <label id="widget-theme-field" class="field" for="cust-theme">Widget theme<select id="cust-theme" class="select input">
           <option value="">Default</option><option value="dark">Dark</option><option value="light">Light</option><option value="transparent">Transparent</option>
         </select></label>
         <label id="accent-field" class="field full" for="cust-accent" hidden><span>AMS 3H active tray outline</span><input id="cust-accent" class="input" type="color"></label>

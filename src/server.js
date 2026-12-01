@@ -15,6 +15,7 @@ const { sameOrigin } = require('./lib/requestOrigin');
 const { samePrinterConnection } = require('./lib/printerConnection');
 const { checkContainerData } = require('./lib/containerData');
 const { publicTelemetry } = require('./lib/cameraTelemetry');
+const { createNoteStore } = require('./lib/noteStore');
 const { calibrationStatus } = require('../public/js/gcode-job');
 const { reading } = require('../public/widgets/_telemetry');
 
@@ -26,6 +27,7 @@ const paths = {
   data: configMod.DATA_DIR,
 };
 const DATA_FILE = path.join(paths.data, 'data.json');
+const noteStore = createNoteStore(paths.data);
 
 if (process.env.BAMBUBOARD_CONTAINER === '1') {
   try { checkContainerData(paths.data); } catch (error) {
@@ -38,11 +40,11 @@ if (process.env.BAMBUBOARD_CONTAINER === '1') {
 let config = configMod.load();
 function getConfig() { return config; }
 let configWrites = Promise.resolve();
-function saveConfig(update) {
+function saveConfig(update, options) {
   const operation = configWrites.then(async () => {
     const next = update(config);
     if (next !== config) {
-      await configMod.save(next);
+      await configMod.save(next, config, options);
       config = next;
     }
   });
@@ -75,6 +77,7 @@ function configuredPrinter(settings) {
     dataPath: DATA_FILE,
     log,
     onPrinterDetected: detected => onPrinterDetected(source, settings, detected),
+    noteStore,
   });
   return source;
 }
@@ -130,11 +133,13 @@ app.get('/data.json', async (_req, res) => {
   res.json(snapshot);
 });
 
-app.use('/api', buildApiRouter({ getConfig, saveConfig, reloadPrinter, retryPrinter: () => printer.connect(), getStatus, paths }));
+const cloud = buildAuthRouter({ getConfig, saveConfig, paths });
+app.use('/api', buildApiRouter({ getConfig, saveConfig, reloadPrinter, retryPrinter: () => printer.connect(), getStatus,
+  getCloudStatus: cloud.status, noteStore, paths }));
 app.use('/api/obs', buildObsSceneRouter({ paths, getConfig }));
-const gcodeRoutes = buildGcodeRouter({ getConfig, paths });
+const gcodeRoutes = buildGcodeRouter({ getConfig, paths, getTelemetryConnection: () => printer.telemetryConnection });
 app.use('/api/gcode', gcodeRoutes.router);
-app.use('/', buildAuthRouter({ getConfig, saveConfig, paths }));
+app.use('/', cloud.router);
 
 // Legacy /note endpoints — used by the notes widget (public/widgets/notes/*.html).
 // The widget expects { content: string } shape; the new /api/note returns
@@ -144,18 +149,19 @@ const fsp = fs.promises;
 app.get('/note', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
-    const raw = await fsp.readFile(path.join(paths.data, 'note.json'), 'utf-8')
-      .then(JSON.parse, error => { if (error.code !== 'ENOENT') throw error; return {}; });
-    if (!raw.manual) {
+    const note = await noteStore.read();
+    if (!note.manual && printer.telemetryConnection === 'online') {
       // A built-in job has no model. Display its state without saving it as
       // a print note or altering a manually set footer.
       let currentPrint;
-      try { currentPrint = reading(JSON.parse(await fsp.readFile(DATA_FILE, 'utf-8'))).print; } catch (_) {}
+      try {
+        const snapshot = JSON.parse(await fsp.readFile(DATA_FILE, 'utf-8'));
+        currentPrint = reading(snapshot, { connection: printer.telemetryConnection }).print;
+      } catch (_) {}
       const status = calibrationStatus(currentPrint);
       if (status) return res.json({ content: status });
     }
-    const content = typeof raw.text === 'string' ? raw.text : typeof raw.content === 'string' ? raw.content : '';
-    res.json({ content });
+    res.json({ content: note.text });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -165,8 +171,7 @@ app.put('/note', async (req, res) => {
     const content = (req.body && typeof req.body.content === 'string') ? req.body.content
                   : (req.body && typeof req.body.text === 'string')    ? req.body.text
                   : '';
-    await fsp.writeFile(path.join(paths.data, 'note.json'),
-      JSON.stringify({ text: content, manual: true, updatedAt: Date.now() }));
+    await noteStore.write(content);
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -249,6 +254,6 @@ let shuttingDown = false;
   try { printer.stop(); } catch (_) {}
   const deadline = setTimeout(() => { videoRoutes.forceStop(); streamRoutes.forceStop(); process.exit(0); }, 10000);
   deadline.unref();
-  await Promise.allSettled([configWrites, gcodeRoutes.stop(), streamRoutes.stop(), videoRoutes.stop()]);
+  await Promise.allSettled([configWrites, cloud.stop(), noteStore.stop(), gcodeRoutes.stop(), streamRoutes.stop(), videoRoutes.stop()]);
   process.exit(0);
 }));

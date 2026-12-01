@@ -15,9 +15,10 @@ const tls = require('tls');
 const { EventEmitter } = require('events');
 
 const PORT = 6000;
-const JPEG_START = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+const JPEG_START = Buffer.from([0xff, 0xd8, 0xff]);
 const JPEG_END = Buffer.from([0xff, 0xd9]);
 const RECONNECT_MS = 3000;
+const FRAME_TIMEOUT_MS = 12000;
 
 // 80-byte auth packet: 16-byte header (0x40, 0x3000, 0, 0) + 32-byte username
 // + 32-byte access code, both NUL-padded.
@@ -31,27 +32,41 @@ function buildAuthPacket(accessCode) {
 }
 
 class ChamberImageStream extends EventEmitter {
-  constructor({ host, accessCode }) {
+  constructor({ host, accessCode, frameTimeoutMs = FRAME_TIMEOUT_MS, reconnectMs = RECONNECT_MS }) {
     super();
     this.host = host;
     this.accessCode = accessCode;
+    this.frameTimeoutMs = frameTimeoutMs;
+    this.reconnectMs = reconnectMs;
     this.lastFrame = null;
-    this._stopped = false;
+    this.state = 'idle';
+    this._stopped = true;
     this._sock = null;
     this._reconnect = null;
+    this._frameWatchdog = null;
   }
 
-  start() { this._stopped = false; this._connect(); return this; }
+  start() {
+    if (this._stopped) {
+      this._stopped = false;
+      this.state = 'connecting';
+      this._connect();
+    }
+    return this;
+  }
 
   stop() {
     this._stopped = true;
+    this.state = 'idle';
+    this.lastFrame = null;
+    clearTimeout(this._frameWatchdog);
     if (this._reconnect) { clearTimeout(this._reconnect); this._reconnect = null; }
     if (this._sock) { try { this._sock.destroy(); } catch (_) {} this._sock = null; }
   }
 
   _scheduleReconnect() {
     if (this._stopped || this._reconnect) return;
-    this._reconnect = setTimeout(() => { this._reconnect = null; this._connect(); }, RECONNECT_MS);
+    this._reconnect = setTimeout(() => { this._reconnect = null; this._connect(); }, this.reconnectMs).unref();
   }
 
   _connect() {
@@ -61,12 +76,28 @@ class ChamberImageStream extends EventEmitter {
     let buf = Buffer.alloc(0);
 
     const sock = tls.connect({ host: this.host, port: PORT, rejectUnauthorized: false, timeout: 8000 }, () => {
+      if (this._sock !== sock || this._stopped) return;
       sock.write(buildAuthPacket(this.accessCode));
       this.emit('connect');
     });
     this._sock = sock;
+    const retire = () => {
+      if (this._sock !== sock || this._stopped) return;
+      this._sock = null;
+      this.state = 'reconnecting';
+      this.lastFrame = null;
+      clearTimeout(this._frameWatchdog);
+      sock.destroy();
+      this._scheduleReconnect();
+    };
+    const armWatchdog = () => {
+      clearTimeout(this._frameWatchdog);
+      this._frameWatchdog = setTimeout(retire, this.frameTimeoutMs).unref();
+    };
+    armWatchdog();
 
     sock.on('data', (chunk) => {
+      if (this._sock !== sock || this._stopped) return;
       buf = Buffer.concat([buf, chunk]);
       // TCP can coalesce/split, so drive a state machine off the buffer rather
       // than assuming one recv == one logical message.
@@ -84,8 +115,10 @@ class ChamberImageStream extends EventEmitter {
         if (img.length < payloadSize) break;     // wait for more
         const frame = img;
         img = null;
-        if (frame.subarray(0, 4).equals(JPEG_START) && frame.subarray(-2).equals(JPEG_END)) {
+        if (frame.subarray(0, JPEG_START.length).equals(JPEG_START) && frame.subarray(-2).equals(JPEG_END)) {
           this.lastFrame = frame;
+          this.state = 'streaming';
+          armWatchdog();
           this.emit('frame', frame);
         } else {
           this.emit('warn', 'JPEG magic bytes missing');
@@ -93,9 +126,13 @@ class ChamberImageStream extends EventEmitter {
       }
     });
 
-    sock.on('error', (e) => { this.emit('error', e); try { sock.destroy(); } catch (_) {} this._scheduleReconnect(); });
-    sock.on('timeout', () => { try { sock.destroy(); } catch (_) {} this._scheduleReconnect(); });
-    sock.on('close', () => { if (!this._stopped) this._scheduleReconnect(); });
+    sock.on('error', error => {
+      if (this._sock !== sock || this._stopped) return;
+      retire();
+      this.emit('error', error);
+    });
+    sock.on('timeout', retire);
+    sock.on('close', retire);
   }
 }
 

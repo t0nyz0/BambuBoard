@@ -264,8 +264,12 @@ function updateUndoButtons () {
   document.getElementById('redo-btn').disabled = !state.original || currentEdit || historyIndex(state.future) < 0;
 }
 
+let loadRequest = 0;
+
 // ---- bootstrap ----
 (async function init () {
+  els.loader().addEventListener('change', onLoaderChange);
+  document.getElementById('retry-layouts-btn').addEventListener('click', populateLoader);
   populateLoader();
   fitZoom();
   // Re-fit on window resize, and also when the shell itself changes size
@@ -318,6 +322,7 @@ function updateUndoButtons () {
       return;
     }
     if (state.selectedIndex < 0 || !e.target.closest('#canvas, .layer-row.selected .lr-name')) return;
+    if (e.altKey || meta || e.isComposing || e.keyCode === 229) return;
     const step = e.shiftKey ? 10 : 1;
     let dx = 0, dy = 0;
     if (e.key === 'ArrowLeft')  dx = -step;
@@ -380,8 +385,7 @@ function updateUndoButtons () {
     const frame = Array.from(els.canvas().querySelectorAll('.scene-item iframe')).find(iframe => iframe.contentWindow === event.source);
     if (!frame) return;
     if (message.type === 'bambuboard:gcode-view-ready') {
-      const item = state.items[Number(frame.closest('.scene-item').dataset.idx)];
-      const source = state.sources[item?.name];
+      const source = state.sources[frame._widgetSourceName];
       if (isWidgetSrc(source) && widgetSlugOf(source) === 'gcode-viz') sendGcodeView(frame, source);
       return;
     }
@@ -391,7 +395,7 @@ function updateUndoButtons () {
     state.measuredFrames.add(frame);
     const item = state.items[state.selectedIndex];
     const source = state.sources[item?.name];
-    if (state.selectedIndex === Number(frame.closest('.scene-item').dataset.idx)) refreshAutoSizeButton(item, source);
+    if (frame === selectedWidgetFrame()) refreshAutoSizeButton(item, source);
   });
   document.getElementById('inspector-close').addEventListener('click', () => {
     deselectItem();
@@ -426,20 +430,59 @@ function updateUndoButtons () {
   setupCanvasDrop();
 })();
 
+async function loadLayoutJson(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    return response.ok ? await response.json() : null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function loadLayoutOptions(url) {
+  const options = await loadLayoutJson(url);
+  return Array.isArray(options) ? options.filter(item => typeof item?.slug === 'string') : null;
+}
+
 async function populateLoader () {
-  const [tplR, scnR, statusR] = await Promise.all([
-    fetch('/api/obs/templates').then(r => r.json()).catch(() => []),
-    fetch('/api/obs/scenes').then(r => r.json()).catch(() => []),
-    fetch('/api/status').then(r => r.json()).catch(() => null),
+  const startingRequest = loadRequest;
+  const retry = document.getElementById('retry-layouts-btn');
+  const retryFocused = document.activeElement === retry;
+  retry.disabled = true;
+  const [templates, drafts, status] = await Promise.all([
+    loadLayoutOptions('/api/obs/templates'),
+    loadLayoutOptions('/api/obs/scenes'),
+    loadLayoutJson('/api/status'),
   ]);
+  if (templates) state.layoutTemplates = templates;
+  if (drafts) state.layoutDrafts = drafts;
+  const tplR = state.layoutTemplates || [];
+  const scnR = state.layoutDrafts || [];
   const sel = els.loader();
-  sel.innerHTML = '<option value="">— pick a starting point —</option>'
-    + (tplR.length ? '<optgroup label="Templates">' + tplR.map(t =>
-        `<option value="tpl:${t.slug}">${escape(t.label || t.slug)}</option>`).join('') + '</optgroup>' : '')
-    + (scnR.length ? '<optgroup label="Saved scenes">' + scnR.map(s =>
-        `<option value="scn:${s.slug}">${escape(s.name)}</option>`).join('') + '</optgroup>' : '')
-    + '<optgroup label="From file"><option value="upload">Upload a .json file…</option></optgroup>';
-  sel.addEventListener('change', onLoaderChange);
+  const statusLabel = document.getElementById('layout-load-status');
+  statusLabel.hidden = Boolean(templates && drafts);
+  statusLabel.textContent = !templates || !drafts ? 'Some layouts could not be loaded.' : '';
+  retry.hidden = Boolean(templates && drafts);
+  retry.disabled = false;
+  const selected = sel.value || state.loaderValue || '';
+  function group(label, items, prefix) {
+    const group = document.createElement('optgroup');
+    group.label = label;
+    for (const item of items) {
+      const value = prefix + item.slug;
+      group.appendChild(new Option(item.label || item.name || item.slug, value, false, value === selected));
+    }
+    return group;
+  }
+  sel.replaceChildren(new Option('— pick a starting point —', ''));
+  if (tplR.length) sel.appendChild(group('Templates', tplR, 'tpl:'));
+  if (scnR.length) sel.appendChild(group('Saved scenes', scnR, 'scn:'));
+  sel.appendChild(group('From file', [{ slug: 'upload', label: 'Upload a .json file…' }], ''));
+  if (retryFocused && retry.hidden && !sel.disabled) sel.focus({ preventScroll: true });
 
   // Auto-select the template that matches the connected printer's type so
   // users don't have to pick from the dropdown on every page load. Looks at
@@ -448,16 +491,16 @@ async function populateLoader () {
   // (covers X1/P1/A1 — the largest printer family). Show a brief loading
   // indicator while the template fetches, and dispatch a window event when
   // the scene is loaded so the stepper UI can mark Step 3 as in-progress.
-  const startingRequest = loadRequest;
+  if (startingRequest !== loadRequest || state.original) return;
   const active = await refreshPublicationState();
-  if (startingRequest !== loadRequest || state.loaderValue) return;
+  if (startingRequest !== loadRequest || state.original) return;
   const saved = scnR.find(scene => scene.slug === active?.slug) || scnR[0];
   if (saved) {
     sel.value = `scn:${saved.slug}`;
     sel.dispatchEvent(new Event('change'));
     return;
   }
-  const printerType = statusR && statusR.printer && statusR.printer.type;
+  const printerType = status?.printer?.type;
   if (tplR.length) {
     let pick = null;
     if (printerType) {
@@ -485,7 +528,6 @@ async function populateLoader () {
   }
 }
 
-let loadRequest = 0;
 async function onLoaderChange (e) {
   const select = e.target;
   const v = select.value;
@@ -542,7 +584,10 @@ function onFileUpload (e) {
       loadCollection(JSON.parse(fr.result), { name: (f.name || '').replace(/\.[^.]+$/, '') });
       state.loaderValue = '';
       els.loader().value = '';
-    } catch (err) { window.toast('Invalid JSON: ' + err.message, 'error'); }
+    } catch (err) {
+      const reason = err instanceof SyntaxError ? 'This file does not contain valid JSON.' : err.message;
+      window.toast('Could not import the layout. ' + reason, 'error');
+    }
     finally { state.loading = false; updateDiff(); }
   };
   fr.onerror = () => {
@@ -555,9 +600,16 @@ function onFileUpload (e) {
 }
 
 function loadCollection (json, identity = {}) {
-  const scenes = Array.isArray(json?.sources) ? json.sources.filter(s => s?.id === 'scene') : [];
-  if (!scenes.length || scenes.some(s => !s.name || !Array.isArray(s.settings?.items))) {
-    throw new Error('The file must contain an OBS scene with a sources and items array.');
+  const sources = Array.isArray(json?.sources) ? json.sources : [];
+  const scenes = sources.filter(source => source?.id === 'scene');
+  const containers = [...scenes, ...sources.filter(source => source?.id === 'group'),
+    ...(Array.isArray(json?.groups) ? json.groups : [])];
+  if (!scenes.length || containers.some(source => typeof source?.name !== 'string' || !source.name.trim() || !Array.isArray(source.settings?.items))) {
+    throw new Error('Choose an OBS scene collection with named scenes and layer lists.');
+  }
+  for (const source of containers) {
+    const invalid = source.settings.items.findIndex(item => typeof item?.name !== 'string' || !item.name.trim());
+    if (invalid >= 0) throw new Error(`Layer ${invalid + 1} in “${source.name}” is missing its source name.`);
   }
   state.history = [];
   state.future = [];
@@ -583,7 +635,7 @@ function hydrateCollection (json, { draftName, liveSceneName, sceneName, customi
   state.draftName = draftName;
   state.liveSceneName = pickScene([liveSceneName, json.current_program_scene, json.current_scene]);
   state.sceneName = pickScene([sceneName, json.current_scene, state.liveSceneName]);
-  state.sources = Object.fromEntries(json.sources.filter(source => source && source.name).map(source => [source.name, source]));
+  state.sources = Object.fromEntries(BBSceneContent.collectionSources(json));
   state.items = structuredClone(state.sources[state.sceneName].settings.items);
   state.selectedIndex = -1;
   if (selection) {
@@ -701,6 +753,7 @@ function fitZoom () {
 function naturalDimsFor (src) {
   const settings = (src && src.settings) || {};
   const id = src && src.id;
+  if (BBSceneContent.isScene(src)) return BBSceneContent.customSceneSize(src) || { w: CANVAS_W, h: CANVAS_H };
   if (settings.width && settings.height) return { w: settings.width, h: settings.height };
   if (id === 'color_source')   return { w: settings.width || CANVAS_W, h: settings.height || CANVAS_H };
   if (id === 'image_source' || id === 'image_source_v2') return { w: settings.width || 600, h: settings.height || 400 };
@@ -783,8 +836,11 @@ function isBackdrop(item, rect) {
 // A closest open row starts at the preferred Y or at an obstacle's edge.
 // Scan only the occupied horizontal intervals crossing those candidate rows.
 function openSpot(width, height, preferred, obstacles, gap = 8) {
-  const maxX = CANVAS_W - width, maxY = CANVAS_H - height;
-  if (maxX < 0 || maxY < 0) return null;
+  // OBS stores transform ratios at single precision. A full-width layer can
+  // come back a small fraction of a pixel wider even though it fits visually.
+  const tolerance = 0.01;
+  if (width > CANVAS_W + tolerance || height > CANVAS_H + tolerance) return null;
+  const maxX = Math.max(0, CANVAS_W - width), maxY = Math.max(0, CANVAS_H - height);
   const clamp = (value, low, high) => Math.min(Math.max(low, value), high);
   const rows = new Set([0, maxY, preferred.y, ...obstacles.flatMap(rect => [rect.y - height - gap, rect.y + rect.h + gap])]
     .map(y => clamp(y, 0, maxY)));
@@ -905,6 +961,7 @@ function previewLayerKey(item) {
 }
 
 function previewSourceKey(source) {
+  if (BBSceneContent.isScene(source)) return JSON.stringify([source.id, source.name]);
   if (isWidgetSrc(source)) {
     const slug = widgetSlugOf(source);
     const params = widgetParams(slug, source);
@@ -992,7 +1049,6 @@ function renderItem (item, idx, replacing) {
     if (!src) return;
     if (src.enabled === false) return; // OBS source disabled
     const c = els.canvas();
-    const sz = itemSize(item, src);
 
     const node = document.createElement('div');
     node.className = 'scene-item';
@@ -1001,80 +1057,7 @@ function renderItem (item, idx, replacing) {
     const body = document.createElement('div');
     body.className = 'body';
 
-    if (isWidgetSrc(src)) {
-      // Render iframe at the source's natural design viewport, then visually
-      // scale it to the rendered size. This matches OBS's browser-source pipeline
-      // (browser paints at settings.{width,height}, scene transform scales output).
-      const slug = widgetSlugOf(src);
-      const iframe = mkIframe(widgetUrlForPreview(slug, src), item.name, sz);
-      injectObsCss(iframe, src.settings?.css);
-      body.appendChild(iframe);
-    } else if (src.id === 'browser_source' && src.settings?.url) {
-      // Non-widget browser sources. URLs that point at an image (the H2D
-      // trademark logo, custom badge images, etc.) need to be rendered as
-      // <img> so the wrapper's CSS-derived background (rounded dark backdrop)
-      // shows through the image's transparent pixels. URLs that point at HTML
-      // need an <iframe> so the page actually executes. Customize panel is
-      // suppressed downstream since these aren't ours to theme.
-      applyObsCssApprox(body, src.settings?.css);
-      const url = parseBrowserSourceUrl(src.settings.url)?.href;
-      if (!url) {
-        node.classList.add('placeholder');
-        body.textContent = 'Unsupported browser source URL';
-      } else if (BBSceneContent.looksLikeImageUrl(url)) {
-        const img = document.createElement('img');
-        img.src = url;
-        img.alt = item.name;
-        img.style.width = '100%';
-        img.style.height = '100%';
-        img.style.display = 'block';
-        // If the image fails to load (e.g. it was actually HTML), gracefully
-        // fall back to an iframe so we still show *something*.
-        img.onerror = () => {
-          img.remove();
-          const iframe = mkIframe(url, item.name, sz);
-          body.appendChild(iframe);
-        };
-        body.appendChild(img);
-      } else {
-        body.appendChild(mkIframe(url, item.name, sz));
-      }
-    } else if (src.id === 'color_source') {
-      // OBS color source: solid filled rectangle. The H2D template uses this as
-      // a full-canvas dark background; rendering it correctly is what makes the
-      // editor's visual layout match what OBS would actually composite.
-      body.style.background = obsColorToCss(src.settings?.color);
-    } else if (src.id === 'image_source' || src.id === 'image_source_v2') {
-      const img = document.createElement('img');
-      img.src = src.settings?.file || src.settings?.url || '';
-      img.style.width = '100%';
-      img.style.height = '100%';
-      img.style.display = 'block';
-      body.appendChild(img);
-    } else if (BBSceneContent.isText(src)) {
-      body.appendChild(BBSceneContent.renderText(src.settings || {}, obsColorToCss));
-    } else if (src.id === 'ffmpeg_source' || src.id === 'vlc_source' || src.id === 'rtsp_source') {
-      // Match Live's printer camera unless this editor has a preview override.
-      const overrideKey = `bb-media-override:${src.uuid || src.name}`;
-      const overrideUrl = localStorage.getItem(overrideKey);
-      if (overrideUrl) {
-        const isImg = /\.(jpe?g|png|gif|webp)$|\/video$|mjpeg/i.test(overrideUrl);
-        const tag = isImg ? document.createElement('img') : document.createElement('video');
-        tag.src = overrideUrl;
-        if (!isImg) { tag.autoplay = true; tag.muted = true; tag.loop = true; tag.playsInline = true; }
-        tag.style.width = '100%';
-        tag.style.height = '100%';
-        tag.style.objectFit = 'contain';
-        tag.style.background = '#000';
-        body.appendChild(tag);
-      } else {
-        body.appendChild(mkIframe('/widgets/camera/index.html', item.name, sz));
-      }
-    } else {
-      // Unknown source type — fall back to a labeled placeholder.
-      node.classList.add('placeholder');
-      body.innerHTML = `<div class="pname">${escape(item.name)}</div><div class="ptype">${escape(src.id || 'source')}</div>`;
-    }
+    renderSourceContent(node, body, item, src, new Set([state.sources[state.sceneName]]));
 
     const label = document.createElement('div');
     label.className = 'label';
@@ -1099,6 +1082,134 @@ function renderItem (item, idx, replacing) {
     });
     if (replacing) removePreviewItem(replacing);
     c.appendChild(node);
+}
+
+function renderSourceContent(node, body, item, src, ancestors) {
+  const sz = itemSize(item, src);
+  if (BBSceneContent.isScene(src)) {
+    if (BBSceneContent.canNest(src, ancestors)) {
+      const contents = document.createElement('div');
+      contents.className = 'nested-scene-content';
+      body.appendChild(contents);
+    }
+  } else if (isWidgetSrc(src)) {
+    // Render iframe at the source's natural design viewport, then visually
+    // scale it to the rendered size. This matches OBS's browser-source pipeline
+    // (browser paints at settings.{width,height}, scene transform scales output).
+    const slug = widgetSlugOf(src);
+    const iframe = mkIframe(widgetUrlForPreview(slug, src), item.name, sz);
+    iframe._widgetSourceName = src.name;
+    injectObsCss(iframe, src.settings?.css);
+    body.appendChild(iframe);
+  } else if (src.id === 'browser_source' && src.settings?.url) {
+    // Non-widget browser sources. URLs that point at an image (the H2D
+    // trademark logo, custom badge images, etc.) need to be rendered as
+    // <img> so the wrapper's CSS-derived background (rounded dark backdrop)
+    // shows through the image's transparent pixels. URLs that point at HTML
+    // need an <iframe> so the page actually executes. Customize panel is
+    // suppressed downstream since these aren't ours to theme.
+    const parsed = parseBrowserSourceUrl(src.settings.url);
+    const url = parsed?.href;
+    if (!url) {
+      node.classList.add('placeholder');
+      body.textContent = 'Unsupported browser source URL';
+    } else if (BBSceneContent.looksLikeImageUrl(url)) {
+      applyObsCssApprox(body, src.settings?.css);
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = item.name;
+      img.style.width = '100%';
+      img.style.height = '100%';
+      img.style.display = 'block';
+      // If the image fails to load (e.g. it was actually HTML), gracefully
+      // fall back to an iframe so we still show *something*.
+      img.onerror = () => {
+        img.remove();
+        const iframe = mkIframe(url, item.name, sz);
+        body.appendChild(iframe);
+      };
+      body.appendChild(img);
+    } else {
+      const iframe = mkIframe(url, item.name, sz);
+      if (parsed.origin === location.origin) injectObsCss(iframe, src.settings?.css);
+      else applyObsCssApprox(body, src.settings?.css);
+      body.appendChild(iframe);
+    }
+  } else if (src.id === 'color_source') {
+    // OBS color source: solid filled rectangle. The H2D template uses this as
+    // a full-canvas dark background; rendering it correctly is what makes the
+    // editor's visual layout match what OBS would actually composite.
+    body.style.background = obsColorToCss(src.settings?.color);
+  } else if (src.id === 'image_source' || src.id === 'image_source_v2') {
+    const img = document.createElement('img');
+    img.src = src.settings?.file || src.settings?.url || '';
+    img.style.width = '100%';
+    img.style.height = '100%';
+    img.style.display = 'block';
+    body.appendChild(img);
+  } else if (BBSceneContent.isText(src)) {
+    body.appendChild(BBSceneContent.renderText(src.settings || {}, obsColorToCss));
+  } else if (src.id === 'ffmpeg_source' || src.id === 'vlc_source' || src.id === 'rtsp_source') {
+    // Match Live's printer camera unless this editor has a preview override.
+    const overrideKey = `bb-media-override:${src.uuid || src.name}`;
+    const overrideUrl = localStorage.getItem(overrideKey);
+    if (overrideUrl) {
+      const isImg = /\.(jpe?g|png|gif|webp)$|\/video$|mjpeg/i.test(overrideUrl);
+      const tag = isImg ? document.createElement('img') : document.createElement('video');
+      tag.src = overrideUrl;
+      if (!isImg) { tag.autoplay = true; tag.muted = true; tag.loop = true; tag.playsInline = true; }
+      tag.style.width = '100%';
+      tag.style.height = '100%';
+      tag.style.objectFit = 'contain';
+      tag.style.background = '#000';
+      body.appendChild(tag);
+    } else {
+      body.appendChild(mkIframe('/widgets/camera/index.html', item.name, sz));
+    }
+  } else {
+    // Unknown source type — fall back to a labeled placeholder.
+    node.classList.add('placeholder');
+    body.innerHTML = `<div class="pname">${escape(item.name)}</div><div class="ptype">${escape(src.id || 'source')}</div>`;
+  }
+
+}
+
+function updateNestedPreview(contents, source, ancestors) {
+  if (!contents) return;
+  const next = new Set(ancestors).add(source);
+  const previous = contents._previewLayers ?? new Map();
+  const mounted = new Map();
+  const occurrences = new Map();
+  source.settings.items.forEach((item, index) => {
+    const identity = previewLayerKey(item);
+    const occurrence = occurrences.get(identity) || 0;
+    occurrences.set(identity, occurrence + 1);
+    const key = JSON.stringify([identity, occurrence]);
+    const child = state.sources[item.name];
+    if (item.visible === false || !child || child.enabled === false || (BBSceneContent.isScene(child) && !BBSceneContent.canNest(child, next))) return;
+    const signature = previewSourceKey(child);
+    let node = previous.get(key);
+    if (node?._previewSourceKey !== signature) {
+      node = document.createElement('div');
+      node.className = 'nested-scene-layer';
+      node._previewSourceKey = signature;
+      const body = document.createElement('div');
+      body.className = 'body';
+      renderSourceContent(node, body, item, child, next);
+      node.appendChild(body);
+      contents.appendChild(node);
+    }
+    const body = node.firstElementChild;
+    positionPreviewItem(node, body, item, child, index);
+    if (BBSceneContent.isScene(child)) updateNestedPreview(body.firstElementChild, child, next);
+    if (isWidgetSrc(child) && widgetSlugOf(child) === 'gcode-viz') sendGcodeView(body.firstElementChild, child);
+    mounted.set(key, node);
+  });
+  // Update order through z-index, leaving surviving iframe documents attached.
+  for (const [key, node] of previous) {
+    if (mounted.get(key) !== node) node.remove();
+  }
+  contents._previewLayers = mounted;
 }
 
 function redrawPreviewItem(idx) {
@@ -1140,8 +1251,8 @@ function widgetUrlForPreview(slug, source = state.sources[state.items[state.sele
 }
 
 function widgetLayers(source) {
-  return state.original.sources.flatMap(scene => {
-    if (scene?.id !== 'scene' && scene?.id !== 'group') return [];
+  return [...BBSceneContent.collectionSources(state.original).values()].flatMap(scene => {
+    if (!BBSceneContent.isScene(scene)) return [];
     const items = scene.name === state.sceneName ? state.items : scene.settings?.items;
     return (items || []).filter(layer => layer.name === source.name);
   });
@@ -1161,13 +1272,14 @@ function resizeWidgetContent(source, layers, width, height) {
     if (layer.name === source.name) applyToDom(index);
   });
   finishEdit();
+  refreshNestedPreviews();
   refreshInspector();
   updateUndoButtons();
   updateDiff();
 }
 
 function selectedWidgetFrame() {
-  return els.canvas().querySelector(`.scene-item[data-idx="${state.selectedIndex}"] iframe`);
+  return els.canvas().querySelector(`.scene-item[data-idx="${state.selectedIndex}"] > .body > iframe`);
 }
 
 async function measureWidgetFit(frame, size) {
@@ -1226,7 +1338,17 @@ function refreshWidgetPreview(source) {
       frame.src = widgetUrlForPreview(slug, source);
     }
   }
+  refreshNestedPreviews();
   refreshAutoSizeButton(state.items[state.selectedIndex], source);
+}
+
+function refreshNestedPreviews() {
+  const ancestors = new Set([state.sources[state.sceneName]]);
+  for (const node of els.canvas().querySelectorAll(':scope > .scene-item')) {
+    const index = Number(node.dataset.idx);
+    const source = state.sources[state.items[index]?.name];
+    if (BBSceneContent.isScene(source)) updateNestedPreview(node.querySelector(':scope > .body > .nested-scene-content'), source, ancestors);
+  }
 }
 
 function sendGcodeView(frame, source) {
@@ -1258,8 +1380,7 @@ function changeGcodeView(view, zoom) {
   if (nextView) cust.view = nextView; else delete cust.view;
   if (nextZoom) cust.zoom = nextZoom; else delete cust.zoom;
   for (const frame of els.canvas().querySelectorAll('.scene-item iframe')) {
-    const frameItem = state.items[Number(frame.closest('.scene-item').dataset.idx)];
-    if (state.sources[frameItem?.name] === source) sendGcodeView(frame, source);
+    if (frame._widgetSourceName === source.name) sendGcodeView(frame, source);
   }
   updateDiff();
   refreshInspector();
@@ -1324,42 +1445,42 @@ function attachDrag (handle, node, resize) {
 
 const previewBlendModes = new Set(['lighten', 'multiply', 'screen', 'darken', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'overlay']);
 
-function updatePreviewLayout(node, item, src, idx, showNaturalSize = false) {
+function positionPreviewItem(node, body, item, src, index) {
   const sz = itemSize(item, src);
   const align = alignOffsets(item.align);
-  node._previewItem = item;
-  node.dataset.idx = idx;
-  node.classList.toggle('selected', idx === state.selectedIndex);
-  node.classList.toggle('item-hidden', item.visible === false);
-  node.classList.toggle('locked', item.locked === true);
-  // Changing stacking order via CSS keeps each iframe attached to its
-  // current document. Moving it within the DOM can reload the widget.
-  node.style.zIndex = idx + 1;
-  // OBS position and rotation are relative to the source's alignment anchor.
+  // Keep the elements attached and change stacking order without reloading the iframes.
+  node.style.zIndex = index + 1;
   node.style.left = ((item.pos?.x || 0) - sz.w * align.ox) + 'px';
-  node.style.top  = ((item.pos?.y || 0) - sz.h * align.oy) + 'px';
+  node.style.top = ((item.pos?.y || 0) - sz.h * align.oy) + 'px';
   node.style.width = sz.w + 'px';
   node.style.height = sz.h + 'px';
   node.style.transformOrigin = item.rot ? `${(align.ox * 100).toFixed(2)}% ${(align.oy * 100).toFixed(2)}%` : '';
   node.style.transform = item.rot ? `rotate(${item.rot}deg)` : '';
   node.style.mixBlendMode = previewBlendModes.has(item.blend_type) ? item.blend_type : '';
-  const iframe = node.querySelector('iframe');
-  if (iframe) {
-    iframe.style.width  = sz.naturalW + 'px';
-    iframe.style.height = sz.naturalH + 'px';
-    iframe.style.transform = `scale(${sz.scaleX}, ${sz.scaleY})`;
+  const content = body.firstElementChild;
+  if (content?.tagName === 'IFRAME' || content?.classList.contains('nested-scene-content')) {
+    content.style.width = sz.naturalW + 'px';
+    content.style.height = sz.naturalH + 'px';
+    content.style.transform = `scale(${sz.scaleX}, ${sz.scaleY})`;
   }
-  const body = node.querySelector('.body');
   const crop = [item.crop_top, item.crop_right, item.crop_bottom, item.crop_left];
-  // OBS crop values are in natural pixels. Scale to the rendered viewport.
-  if (body) {
-    body.style.clipPath = crop.some(Boolean)
-      ? `inset(${crop.map((value, i) => `${(value || 0) * (i % 2 === 0 ? sz.scaleY : sz.scaleX)}px`).join(' ')})`
-      : '';
-    const image = body.querySelector('img');
-    if (image && BBSceneContent.isImage(src)) BBSceneContent.renderImage(image, item, src);
-  }
-  const lbl = node.querySelector('.label');
+  body.style.clipPath = crop.some(Boolean)
+    ? `inset(${crop.map((value, i) => `${(value || 0) * (i % 2 === 0 ? sz.scaleY : sz.scaleX)}px`).join(' ')})`
+    : '';
+  if (content?.tagName === 'IMG' && BBSceneContent.isImage(src)) BBSceneContent.renderImage(content, item, src);
+  return sz;
+}
+
+function updatePreviewLayout(node, item, src, idx, showNaturalSize = false) {
+  node._previewItem = item;
+  node.dataset.idx = idx;
+  node.classList.toggle('selected', idx === state.selectedIndex);
+  node.classList.toggle('item-hidden', item.visible === false);
+  node.classList.toggle('locked', item.locked === true);
+  const body = node.querySelector(':scope > .body');
+  const sz = positionPreviewItem(node, body, item, src, idx);
+  if (BBSceneContent.isScene(src)) updateNestedPreview(body.firstElementChild, src, new Set([state.sources[state.sceneName]]));
+  const lbl = node.querySelector(':scope > .label');
   if (lbl) {
     const natural = showNaturalSize ? ` (natural ${Math.round(sz.naturalW)}×${Math.round(sz.naturalH)})` : '';
     lbl.textContent = `${item.name} · ${Math.round(sz.w)}×${Math.round(sz.h)}${natural}`;
@@ -1688,8 +1809,16 @@ function refreshInspector () {
     document.getElementById('gcode-view-reset').disabled = !cust.view && !cust.zoom;
   }
   document.getElementById('cust-block').style.display = cust ? '' : 'none';
+  document.getElementById('widget-title-field').hidden = slug === 'gcode-viz';
+  document.getElementById('widget-theme-field').hidden = slug === 'gcode-viz';
   document.getElementById('accent-field').hidden = slug !== 'ams';
+  const appearanceHelp = document.getElementById('shared-appearance-help');
+  appearanceHelp.hidden = layers.length < 2;
+  appearanceHelp.textContent = viewportLocked
+    ? 'Unlock all layers using this widget to change its appearance.'
+    : 'Appearance changes apply wherever this widget is used.';
   if (cust !== null) {
+    for (const input of document.querySelectorAll('#cust-block input, #cust-block select')) input.disabled = viewportLocked;
     setValue('cust-title', cust.title || '');
     setValue('cust-theme', cust.theme || '');
     setValue('cust-accent', cust.accent ? '#' + cust.accent : '#51a34f');
@@ -1783,12 +1912,15 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!item || item.locked) return;
       const src = state.sources[item.name];
       if (!isWidgetSrc(src)) return;
+      if (widgetSlugOf(src) === 'gcode-viz' && (k === 'title' || k === 'theme')) return;
+      const layers = widgetLayers(src);
+      if (layers.some(layer => layer.locked)) return;
       const keyOfSource = customizationKeyOf(src);
       const key = k === 'font' ? 'fontSize' : k;
       let val = e.target.value;
       if (k === 'accent') val = val.replace(/^#/, '');
       if ((state.customizations[keyOfSource]?.[key] || '') === (val || '')) return;
-      snapshot();
+      snapshot(layers.length === 1 ? state.sceneName : null);
       const cust = state.customizations[keyOfSource] ||= {};
       if (val === '' || val == null) delete cust[key]; else cust[key] = val;
       refreshWidgetPreview(src);
@@ -2154,8 +2286,9 @@ function restoreLive () {
 async function refreshSavedScenes (selectSlug) {
   const sel = els.loader();
   if (!sel) return;
-  let scnR = [];
-  try { scnR = await fetch('/api/obs/scenes').then(r => r.json()); } catch (_) { return; }
+  const scnR = await loadLayoutOptions('/api/obs/scenes');
+  if (!scnR) return;
+  state.layoutDrafts = scnR;
   const prev = sel.value;
   // Replace the existing Saved-scenes optgroup, leaving Templates / Upload alone.
   const oldGroup = Array.from(sel.querySelectorAll('optgroup'))
@@ -2201,6 +2334,27 @@ function updateCanvasInfoBtn () {
   btn.setAttribute('aria-label', `${size}, change draft canvas size`);
 }
 
+function resizeNestedSceneItem(item, size, width, height, ratio) {
+  // Its children have already been scaled in scene coordinates. Keep the old
+  // source-to-layer scale and adjust the anchor for any extra canvas padding.
+  const renderedW = width * size.scaleX;
+  const renderedH = height * size.scaleY;
+  if (hasSizeBounds(item)) setLayerRenderSize(item, size, renderedW, renderedH);
+  const { ox, oy } = alignOffsets(item.align);
+  const dx = ox * (renderedW - size.w * ratio);
+  const dy = oy * (renderedH - size.h * ratio);
+  const angle = (item.rot || 0) * Math.PI / 180;
+  if (dx || dy) {
+    item.pos = { ...item.pos,
+      x: (item.pos?.x ?? 0) + dx * Math.cos(angle) - dy * Math.sin(angle),
+      y: (item.pos?.y ?? 0) + dx * Math.sin(angle) + dy * Math.cos(angle),
+    };
+  }
+  for (const crop of ['crop_top', 'crop_right', 'crop_bottom', 'crop_left']) {
+    if (Number.isFinite(item[crop])) item[crop] = Math.round(item[crop] * ratio);
+  }
+}
+
 function pickCanvasResolution () {
   if (!state.original) return;
 
@@ -2209,12 +2363,12 @@ function pickCanvasResolution () {
     '2560×1440 (2K / QHD)',
     '3840×2160 (4K / UHD)',
     '1280×720 (HD)',
-    '1280×800 (720p widescreen)',
+    '1280×800 (16:10)',
     'Custom…',
   ];
   const labels = presets.map((p, i) => `${i + 1}. ${p}`).join('\n');
   const cur = `${CANVAS_W}×${CANVAS_H}`;
-  const choice = prompt(`Draft canvas size\nCurrent: ${cur}\n\n${labels}\n\nAfter applying to Live, match your OBS Browser Source dimensions to this size.`, '1');
+  const choice = prompt(`Draft canvas size\nCurrent: ${cur}\n\n${labels}\n\nUnlocked layers scale to fit. Locked layer transforms stay in place. After applying to Live, match your OBS Browser Source dimensions to this size.`, '1');
   if (!choice) return;
   const idx = parseInt(choice, 10) - 1;
   let w = CANVAS_W, h = CANVAS_H;
@@ -2238,21 +2392,29 @@ function pickCanvasResolution () {
   if (w === CANVAS_W && h === CANVAS_H) return;
   snapshot(null);
 
-  // Scale all widget positions and sizes proportionally to the new resolution.
-  const scaleX = w / CANVAS_W;
-  const scaleY = h / CANVAS_H;
-  state.items.forEach(item => {
-    if (item.pos) {
-      item.pos = { x: item.pos.x * scaleX, y: item.pos.y * scaleY };
+  // Fit the old canvas into the new one from its top-left corner. A single
+  // ratio preserves shapes and keeps all scenes in the collection aligned.
+  const ratio = Math.min(w / CANVAS_W, h / CANVAS_H);
+  for (const scene of Object.values(state.sources)) {
+    if (scene.id !== 'scene' || BBSceneContent.customSceneSize(scene)) continue;
+    const items = scene.name === state.sceneName ? state.items : scene.settings.items;
+    for (const item of items) {
+      if (item.locked) continue;
+      if (item.pos) item.pos = { ...item.pos, x: (item.pos.x ?? 0) * ratio, y: (item.pos.y ?? 0) * ratio };
+      const source = state.sources[item.name];
+      const size = itemSize(item, source);
+      if (source?.id === 'scene' && !BBSceneContent.customSceneSize(source)) {
+        resizeNestedSceneItem(item, size, w, h, ratio);
+      } else if (source?.id === 'color_source' && !hasSizeBounds(item)) {
+        // The inferred native dimension follows the canvas for color sources.
+        const nativeW = source.settings?.width || w;
+        const nativeH = source.settings?.height || h;
+        item.scale = { ...item.scale, x: size.w * ratio / nativeW, y: size.h * ratio / nativeH };
+      } else {
+        setLayerRenderSize(item, size, size.w * ratio, size.h * ratio);
+      }
     }
-    // Scale bounds (bounds_type items)
-    if (item.bounds_type && item.bounds_type !== 0 && item.bounds) {
-      item.bounds = { x: item.bounds.x * scaleX, y: item.bounds.y * scaleY };
-    } else if (item.scale) {
-      // Scale-driven items: multiply scale by the ratio.
-      item.scale = { x: item.scale.x * scaleX, y: item.scale.y * scaleY };
-    }
-  });
+  }
 
   CANVAS_W = w;
   CANVAS_H = h;
@@ -2262,7 +2424,15 @@ function pickCanvasResolution () {
   updateCanvasInfoBtn();
   fitZoom();
   render();
-  window.toast && window.toast(`Canvas: ${w}×${h}. Widgets scaled proportionally.`);
+  const lockedOutside = Object.values(state.sources).some(scene => scene.id === 'scene' && !BBSceneContent.customSceneSize(scene)
+    && (scene.name === state.sceneName ? state.items : scene.settings.items).some(item => {
+      if (!item.locked || item.visible === false) return false;
+      const { x, y, w: width, h: height } = layerRect(item);
+      return x < 0 || y < 0 || x + width > w || y + height > h;
+    }));
+  window.toast(lockedOutside
+    ? `Canvas changed to ${w}×${h}. Review locked layers that extend past the canvas.`
+    : `Canvas changed to ${w}×${h}. Unlocked layers were scaled to fit.`, lockedOutside ? 'warn' : undefined);
 }
 
 // Keep broad widget roles while finding open space at actual rendered size.

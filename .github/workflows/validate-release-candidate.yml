@@ -1,0 +1,9 @@
+name: Validate BambuBoard 3.3.5 candidate
+on:
+  push:
+    branches: ['validate/3.3.5']
+permissions:
+  contents: read
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml

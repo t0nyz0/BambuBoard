@@ -15,7 +15,7 @@ Runs on your own network. No cloud account required for core features.
 [![License](https://img.shields.io/github/license/t0nyz0/BambuBoard?style=flat-square&color=51a34f)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-2496ed?style=flat-square&logo=docker&logoColor=white)](https://github.com/t0nyz0/BambuBoard/pkgs/container/bambuboard)
 [![Build](https://img.shields.io/github/actions/workflow/status/t0nyz0/BambuBoard/docker-publish.yml?branch=main&style=flat-square&label=build)](https://github.com/t0nyz0/BambuBoard/actions/workflows/docker-publish.yml)
-[![Server tests](https://img.shields.io/badge/server_tests-163-51a34f?style=flat-square)](.github/workflows/validate.yml)
+[![Server tests](https://img.shields.io/badge/server_tests-174-51a34f?style=flat-square)](.github/workflows/validate.yml)
 [![Stars](https://img.shields.io/github/stars/t0nyz0/BambuBoard?style=flat-square&color=51a34f)](https://github.com/t0nyz0/BambuBoard/stargazers)
 
 [Quickstart](#quickstart) · [Install](#install-bambuboard) · [Supported printers](#supported-printers) · [Widgets](#widget-catalog) · [Troubleshooting](#troubleshooting) · [FAQ](#faq) · [What's new](https://github.com/t0nyz0/BambuBoard/releases)

@@ -41,6 +41,7 @@
   function naturalDimsFor(src) {
     const settings = (src && src.settings) || {};
     const id = src && src.id;
+    if (BBSceneContent.isScene(src)) return BBSceneContent.customSceneSize(src) || { w: CANVAS_W, h: CANVAS_H };
     if (settings.width && settings.height) return { w: settings.width, h: settings.height };
     if (id === 'color_source') return { w: settings.width || CANVAS_W, h: settings.height || CANVAS_H };
     if (id === 'image_source' || id === 'image_source_v2') return { w: settings.width || 600, h: settings.height || 400 };
@@ -139,6 +140,7 @@
     const { id } = src;
     const settings = src.settings || {};
     const css = typeof settings.css === 'string' ? settings.css : '';
+    if (BBSceneContent.isScene(src)) return { kind: 'scene', value: src.name };
     if (id === 'color_source') return { kind: 'color', value: obsColorToCss(settings.color) };
     if (id === 'image_source' || id === 'image_source_v2') {
       return { kind: 'image', url: settings.file || settings.url || '', css };
@@ -187,13 +189,21 @@
 
   window.addEventListener('message', event => {
     if (event.origin !== location.origin || event.data?.type !== 'bambuboard:gcode-view-ready') return;
-    const mounted = [...mountedItems.values()].find(item => item.gcodeView && item.element.firstElementChild?.contentWindow === event.source);
+    function findMounted(items) {
+      for (const item of items.values()) {
+        if (item.gcodeView && item.element.firstElementChild?.contentWindow === event.source) return item;
+        const nested = item.children && findMounted(item.children);
+        if (nested) return nested;
+      }
+      return null;
+    }
+    const mounted = findMounted(mountedItems);
     if (mounted) sendGcodeView(mounted);
   });
 
   const blendModes = ['lighten', 'multiply', 'screen', 'darken', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'overlay'];
 
-  function renderItem(item, src, previous, layer) {
+  function renderItem(item, src, previous, layer, sources, ancestors) {
     const content = sourceContent(src);
     if (!content) return null;
     const { kind, url, css, value, identityUrl, gcodeView } = content;
@@ -227,6 +237,11 @@
       ? `inset(${ct * sz.scaleY}px ${cr * sz.scaleX}px ${cb * sz.scaleY}px ${cl * sz.scaleX}px)` : '';
 
     if (!reuse) {
+      if (kind === 'scene') {
+        const contents = document.createElement('div');
+        contents.className = 'nested-scene-content';
+        wrap.appendChild(contents);
+      }
       if (kind === 'color') wrap.style.background = value;
       if (kind === 'text') wrap.appendChild(BBSceneContent.renderText(value, obsColorToCss));
       if (kind === 'image') {
@@ -252,6 +267,13 @@
         wrap.appendChild(frame);
       }
     }
+    if (kind === 'scene') {
+      const contents = wrap.firstElementChild;
+      contents.style.width = sz.naturalW + 'px';
+      contents.style.height = sz.naturalH + 'px';
+      contents.style.transform = `scale(${sz.scaleX}, ${sz.scaleY})`;
+      mounted.children = reconcileItems(src, contents, reuse ? previous.children : new Map(), sources, new Set(ancestors).add(src));
+    }
     if (kind === 'image') BBSceneContent.renderImage(wrap.firstElementChild, item, src);
     if (kind === 'widget') {
       const frame = wrap.firstElementChild;
@@ -269,6 +291,33 @@
       }
     }
     return mounted;
+  }
+
+  function reconcileItems(scene, container, previousItems, sources, ancestors) {
+    const next = new Map();
+    const occurrences = new Map();
+    const items = Array.isArray(scene.settings?.items) ? scene.settings.items : [];
+    items.forEach((item, layer) => {
+      if (typeof item?.name !== 'string') return;
+      // Older layouts lack item IDs. Keep repeated occurrences independent.
+      const identity = item.id == null ? `source:${item.source_uuid || item.name}` : `item:${item.id}`;
+      const occurrence = occurrences.get(identity) || 0;
+      occurrences.set(identity, occurrence + 1);
+      const key = JSON.stringify([identity, occurrence]);
+      if (item.visible === false) return;
+      const source = sources.get(item.name);
+      if (!source || source.enabled === false || (BBSceneContent.isScene(source) && !BBSceneContent.canNest(source, ancestors))) return;
+      const previous = previousItems.get(key);
+      const mounted = renderItem(item, source, previous, layer, sources, ancestors);
+      if (!mounted) return;
+      // Moving a mounted iframe reloads it. Apply order through z-index.
+      if (mounted.element !== previous?.element) container.appendChild(mounted.element);
+      next.set(key, mounted);
+    });
+    for (const [key, previous] of previousItems) {
+      if (next.get(key)?.element !== previous.element) previous.element.remove();
+    }
+    return next;
   }
 
   function fitStage() {
@@ -301,32 +350,8 @@
     const scene = activeSceneOf(json);
     if (!scene) { showMsg(`Scene "${label}" has no renderable scene source.`); return; }
 
-    const sourcesByName = new Map((json.sources || []).filter(src => src?.name).map(src => [src.name, src]));
-    const next = new Map();
-    const occurrences = new Map();
-    const items = (scene.settings && scene.settings.items) || [];
-    items.forEach((item, layer) => {
-      // Some older layouts have no item IDs. Separate repeated occurrences of
-      // those sources too, including hidden items when counting occurrences.
-      const identity = item.id == null ? `source:${item.source_uuid || item.name}` : `item:${item.id}`;
-      const count = occurrences.get(identity) || 0;
-      occurrences.set(identity, count + 1);
-      const key = JSON.stringify([identity, count]);
-      if (item.visible === false) return;
-      const src = sourcesByName.get(item.name);
-      if (!src || src.enabled === false) return;
-      const previous = mountedItems.get(key);
-      const mounted = renderItem(item, src, previous, layer);
-      if (!mounted) return;
-      // Moving a mounted iframe in the DOM reloads it. Keep stable nodes in
-      // place and use z-index to follow OBS's bottom-to-top item order.
-      if (mounted.element !== previous?.element) stage.appendChild(mounted.element);
-      next.set(key, mounted);
-    });
-    for (const [key, previous] of mountedItems) {
-      if (next.get(key)?.element !== previous.element) previous.element.remove();
-    }
-    mountedItems = next;
+    const sources = BBSceneContent.collectionSources(json);
+    mountedItems = reconcileItems(scene, stage, mountedItems, sources, new Set([scene]));
 
     fitStage();
     if (mountedItems.size > 0) hideMsg();
@@ -346,22 +371,26 @@
   async function tick() {
     if (document.hidden || polling) return;
     polling = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
-      const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+      const signal = controller.signal;
       let key, label;
       if (FORCED_SCENE) key = `forced:${FORCED_SCENE}`;
       else {
         const response = await fetch('/api/obs/active', { cache: 'no-store', signal });
-        if (!response.ok) return;
+        if (!response.ok) throw new Error('Live status unavailable');
         const active = await response.json();
-        if (!active || !Object.hasOwn(active, 'slug')) return;
+        if (!active || !Object.hasOwn(active, 'slug')) throw new Error('Live status unavailable');
         key = `${active.slug ?? 'default'}@${active.updatedAt ?? 0}`;
         label = active.name || active.label || active.slug;
       }
       if (key !== lastKey && await render(label, signal)) lastKey = key;
     } catch (_) {
       // Keep the current render after transient failures and retry next tick.
+      if (!mountedItems.size) showMsg('Could not check the published layout. Retrying…');
     } finally {
+      clearTimeout(timeout);
       polling = false;
     }
   }

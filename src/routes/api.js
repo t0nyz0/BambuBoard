@@ -8,14 +8,6 @@ const { testConnection } = require('../mqtt');
 const { probePrinterFiles, GcodeError } = require('../services/printerFiles');
 const { isFirstRun, publicSnapshot, needsRecovery } = require('../config');
 
-function readTokenSync(paths) {
-  try {
-    const txt = fs.readFileSync(path.join(paths.data, 'accessToken.json'), 'utf-8');
-    const t = JSON.parse(txt);
-    return { signedIn: !!(t && t.accessToken), email: t?.email || null };
-  } catch (_) { return { signedIn: false, email: null }; }
-}
-
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isString = value => typeof value === 'string';
 const isBoolean = value => typeof value === 'boolean';
@@ -54,7 +46,7 @@ const printerChecks = {
 
 function buildApiRouter({
   getConfig, saveConfig, reloadPrinter, retryPrinter = reloadPrinter, getStatus, paths,
-  checkPrinterConnection = testConnection, checkGcodeConnection = probePrinterFiles,
+  checkPrinterConnection = testConnection, checkGcodeConnection = probePrinterFiles, getCloudStatus, noteStore,
 }) {
   const router = express.Router();
   let checkingGcode = false;
@@ -88,6 +80,9 @@ function buildApiRouter({
       if (incoming.printer) checkSettings(incoming.printer, printerChecks, 'printer');
       if (incoming.cloudAuth) checkSettings(incoming.cloudAuth, { enabled: isBoolean }, 'cloud');
 
+      // An explicitly entered LAN code belongs to the effective destination
+      // shown in Setup. Save the pair even if an env override supplied that address.
+      const savePrinterConnection = hasSavedAccessCode(incoming.printer);
       let reconnect = false;
       await saveConfig(current => {
         const merged = { ...current, ...incoming };
@@ -101,7 +96,7 @@ function buildApiRouter({
             ? { ...previous, type: 'X1', model: null, detectedFrom: 'config', ...incoming.printer }
             : { ...previous, ...incoming.printer };
           const samePrinter = samePrinterConnection(previous, next);
-          if (hasSavedAccessCode(incoming.printer)) next.accessCode = incoming.printer.accessCode.trim();
+          if (savePrinterConnection) next.accessCode = incoming.printer.accessCode.trim();
           else if (samePrinter) next.accessCode = previous.accessCode;
           else if (hasSavedAccessCode(previous)) throw invalidSettings('Enter the LAN access code for the new printer connection.');
           else next.accessCode = '';
@@ -110,7 +105,7 @@ function buildApiRouter({
             || getStatus().connection !== 'online';
         }
         return merged;
-      });
+      }, { savePrinterConnection });
       if (reconnect) reloadPrinter();
       res.json({ ok: true });
     } catch (e) {
@@ -186,9 +181,10 @@ function buildApiRouter({
     return res.json({ ok: true, message: 'Secure G-code file access is available.' });
   });
 
-  router.get('/status', (req, res) => {
+  router.get('/status', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
     const c = getConfig();
-    const tok = readTokenSync(paths);
+    const cloud = await getCloudStatus?.() || { enabled: !!c.cloudAuth?.enabled, signedIn: false, email: null };
     const st = getStatus();
     // Preserve legacy broker connection fields. Onboarding waits until a
     // current-session printer snapshot is available to the widgets.
@@ -212,9 +208,9 @@ function buildApiRouter({
       telemetryConnection: st.telemetryConnection,
       version: require('../../package.json').version,
       cloudAuth: {
-        enabled: !!c.cloudAuth?.enabled,
-        signedIn: !!c.cloudAuth?.enabled && tok.signedIn,
-        email: tok.email,
+        enabled: cloud.enabled,
+        signedIn: cloud.signedIn,
+        email: cloud.email,
       },
     });
   });
@@ -250,13 +246,8 @@ function buildApiRouter({
   // Tolerates legacy `{ content: "..." }` shape and normalizes to `{ text, manual, updatedAt }`.
   router.get('/note', async (req, res) => {
     try {
-      const raw = JSON.parse(await fsp.readFile(path.join(paths.data, 'note.json'), 'utf-8'));
-      const text = typeof raw.text === 'string' ? raw.text
-                 : typeof raw.content === 'string' ? raw.content
-                 : '';
-      res.json({ text, manual: !!raw.manual, updatedAt: raw.updatedAt || null });
+      res.set('Cache-Control', 'no-store').json(await noteStore.read());
     } catch (e) {
-      if (e.code === 'ENOENT') return res.json({ text: '', manual: false });
       res.status(500).json({ error: e.message });
     }
   });
@@ -265,7 +256,7 @@ function buildApiRouter({
     try {
       const text = (req.body && typeof req.body.text === 'string') ? req.body.text : '';
       const manual = req.body && req.body.manual !== undefined ? !!req.body.manual : true;
-      await fsp.writeFile(path.join(paths.data, 'note.json'), JSON.stringify({ text, manual, updatedAt: Date.now() }));
+      await noteStore.write(text, manual);
       res.json({ ok: true });
     } catch (e) {
       res.status(500).json({ ok: false, error: e.message });

@@ -1,157 +1,87 @@
-// BambuBoard
-// TZ | 11/20/23
+const modelImage = document.getElementById('modelImage');
+const placeholder = '/assets/plate.png';
+const cloudCacheMs = 30_000;
+let currentJob = null;
+let request = null;
+let retryAt = 0;
+let imageReady = false;
+let lastCover = null;
 
-//-------------------------------------------------------------------------------------------------------------
-const protocol = window.location.protocol; // 'http:' or 'https:'
-const serverURL = window.location.hostname; // IP of the computer running this dashboard
-const serverPort = window.location.port;
-//-------------------------------------------------------------------------------------------------------------
-
-let currentState = "OFF";
-let modelImage = "";
-const consoleLogging = false;
-let telemetryObjectMain;
-let calibration = false;
-let modelGeneration = 0;
-const fullServerURL = `${protocol}//${serverURL}:${serverPort}`;
-
-async function retrieveData() {
-  const response = await fetch(fullServerURL + "/data.json", { signal: AbortSignal.timeout(5000) });
-
-  let data = await response.text();
-  let telemetryObject = JSON.parse(data);
-
-  if (telemetryObject.print && 'gcode_state' in telemetryObject.print) {
-    currentState = telemetryObject.print.gcode_state;
-    telemetryObject = telemetryObject.print;
-  }
-  else if (telemetryObject.print)
-  {
-    telemetryObject = "Incomplete";
-  } 
-  else
-  {
-    telemetryObject = null;
-  }
-
-  return telemetryObject;
+function normalizedModelName(name) {
+  return (name || '').split(/[/\\]/).pop().trim().replace(/\.(gcode\.3mf|3mf|gcode)$/i, '').toLowerCase();
 }
 
-  function convertUtc(timestampUtcMs) {
-    var localTime = new Date(timestampUtcMs);
+function showImage(url) {
+  modelImage.hidden = !url;
+  if (url) modelImage.setAttribute('src', url);
+  else modelImage.removeAttribute('src');
+}
 
-    // Formatting the date to a readable string in local time
-    return localTime.toLocaleString();
-  } 
-  function log(logText)
-  {
-    if (consoleLogging)
-    {
-      console.log(logText);
-    }
-  }
-  
-  const sleep = (delay) => new Promise((resolve) => setTimeout(resolve, delay))
+function resetJob(job) {
+  request?.abort();
+  request = null;
+  currentJob = job;
+  retryAt = 0;
+  imageReady = false;
+  showImage('');
+}
 
-// Call the updateLog function to fetch and parse the data
-async function refreshTelemetry() {
+async function fetchModelImage(job) {
+  const controller = new AbortController();
+  const requestedAt = Date.now();
+  request = controller;
+  retryAt = requestedAt + 5000;
   try {
-    const telemetryObject = await retrieveData();
-    telemetryObjectMain = telemetryObject;
-    // Incomplete reports cannot restore the image of the preceding model.
-    if (!telemetryObject || telemetryObject === 'Incomplete' || telemetryObject._bb_job_pending) return;
-    const isCalibration = BBGcodeJob.describe(telemetryObject).calibration;
-    if (isCalibration === calibration) return;
-    calibration = isCalibration;
-    modelGeneration++;
-    if (calibration) {
-      modelImage = '';
-      $('#modelImage').hide().removeAttr('src');
-    } else {
-      void executeTask();
+    const response = await fetch('/login-and-fetch-image', {
+      cache: 'no-store',
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (currentJob !== job) return;
+    if (data.imageUrl === placeholder) {
+      showImage(placeholder);
+      return;
     }
-  } catch (error) {
-    //console.error(error);
-    await sleep(1000);
-  }
-}
-
-async function pollTelemetry() {
-  await refreshTelemetry();
-  setTimeout(pollTelemetry, 1000);
-}
-
-async function executeTask() {
-  if (calibration) return;
-  try {
-      var telemetryObject = telemetryObjectMain;
-      if (telemetryObject != null && telemetryObject != "Incomplete") {
-          if (telemetryObject.layer_num == 0 && currentState == "RUNNING" || modelImage == "") {
-              await loginAndFetchImage();
-          }
-      } 
-      else if (telemetryObject == null){
-        await loginAndFetchImage();
+    // Cloud task history may lag the printer or show another printer's job.
+    // A title match alone cannot confirm a new print with the same name.
+    if (typeof data.imageUrl === 'string' && data.imageUrl && data.imageUrl !== 'NOTENROLLED' &&
+        job.title && typeof data.modelTitle === 'string' && normalizedModelName(data.modelTitle) === job.title) {
+      const priorCover = data.imageUrl === job.priorCover;
+      if (priorCover) {
+        const jobAge = requestedAt - job.observedAt;
+        const cacheAge = Number.isFinite(data.imageAgeMs) ? data.imageAgeMs : cloudCacheMs;
+        if (cacheAge >= jobAge) return;
       }
-  } catch (error) {
-      //console.error(error);
-      await sleep(12000);
+      showImage(data.imageUrl);
+      // A fresh response can legitimately reuse the same image. Keep polling
+      // while it is ambiguous so delayed cloud updates cannot freeze it in place.
+      if (!priorCover) {
+        lastCover = { key: job.key, title: job.title, url: data.imageUrl };
+        imageReady = true;
+      }
+    }
+  } catch (_) {
+    // A new job can cancel the request. Temporary failures retry in place.
+  } finally {
+    if (request === controller) request = null;
   }
 }
 
-// Confirm the current print before requesting cloud model data.
-pollTelemetry().then(executeTask);
-
-// Then set it to run at intervals
-(function scheduleTask() {
-  setTimeout(() => {
-      executeTask();
-      scheduleTask(); // Reschedule the next run
-  }, 5000);
-})();
-
-  // Send credentials to your own server
-  async function loginAndFetchImage() {
-    const generation = modelGeneration;
-    try {
-        const response =  await fetch(fullServerURL + '/login-and-fetch-image', {
-            method: 'GET',
-            headers: { 'Content-Type': 'application/json' }
-        });
-  
-        if (generation !== modelGeneration || calibration) return;
-        let data;
-
-        if (response.status == 401)
-        {
-          window.location.href = 'login.html';
-        }
-        else
-        {
-          data = await response.json();
-        }
-
-        if (generation !== modelGeneration || calibration) return;
-        // Display the image using the extracted URL
-        displayAPIData(data);
-
-    } catch (error) {
-        console.error('Error:', error);
-    }
-  
-  
-  function displayAPIData(data) {
-
-    if (data.imageUrl == "NOTENROLLED")
-    {
-      $('#modelImage').hide();
-    }
-    else
-    {
-      const imageElement = $('#modelImage').attr('src', data.imageUrl);
-      $('#modelImage').show();
-      modelImage = data.imageUrl;
-    }
-
+BBTelemetry.poll(print => {
+  const job = BBGcodeJob.describe(print);
+  if (print._bb_job_pending || !job.available) {
+    if (currentJob) resetJob(null);
+    else showImage('');
+    return;
   }
- }
+  if (job.key !== currentJob?.key) {
+    const title = normalizedModelName(job.name || job.file || job.url);
+    const priorCover = lastCover?.key !== job.key && lastCover?.title === title ? lastCover.url : null;
+    resetJob({ key: job.key, title, priorCover, observedAt: Date.now() });
+  }
+  if (!imageReady && !request && Date.now() >= retryAt) void fetchModelImage(currentJob);
+}, {
+  showStatus() {},
+  onUnavailable() { resetJob(null); },
+});

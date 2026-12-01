@@ -24,7 +24,7 @@ async function fixture(t, upstream, options = {}) {
     },
     fetchCloud: async (url, opts) => { requests.push({ url, opts }); return upstream(url, opts); },
     requestTimeoutMs: options.requestTimeoutMs || 15_000,
-  }));
+  }).router);
   const base = await listen(t, app);
   return {
     data, requests, actions, config: () => config,

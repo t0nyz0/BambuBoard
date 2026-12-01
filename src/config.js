@@ -14,6 +14,7 @@ const LEGACY_CONFIG_PATH = path.join(ROOT, 'config.json');
 const PRIVATE_WRITE = { mode: 0o600, flag: 'wx', flush: true };
 let recoveryPending = false;
 let recoveryBackup = null;
+let savedConfig;
 
 const DEFAULTS = {
   BambuBoard_httpPort: 8080,
@@ -118,20 +119,56 @@ function migrateLegacyDataFiles() {
   }
 }
 
-function applyEnvOverrides(config) {
-  const env = process.env;
-  if (env.BAMBUBOARD_HTTP_PORT)         config.BambuBoard_httpPort = Number(env.BAMBUBOARD_HTTP_PORT);
-  if (env.BAMBUBOARD_TEMP_SETTING)      config.BambuBoard_tempSetting = env.BAMBUBOARD_TEMP_SETTING;
-  if (env.BAMBUBOARD_FAN_PERCENTAGES)   config.BambuBoard_displayFanPercentages = env.BAMBUBOARD_FAN_PERCENTAGES === 'true';
-  if (env.BAMBUBOARD_FAN_ICONS)         config.BambuBoard_displayFanIcons = env.BAMBUBOARD_FAN_ICONS !== 'false';
-  if (env.BAMBUBOARD_LOGGING)           config.BambuBoard_logging = env.BAMBUBOARD_LOGGING === 'true';
-  if (env.BAMBUBOARD_PRINTER_URL)       config.printer.url = env.BAMBUBOARD_PRINTER_URL;
-  if (env.BAMBUBOARD_PRINTER_PORT)      config.printer.port = env.BAMBUBOARD_PRINTER_PORT;
-  if (env.BAMBUBOARD_PRINTER_SN)        config.printer.serialNumber = env.BAMBUBOARD_PRINTER_SN;
-  if (env.BAMBUBOARD_PRINTER_ACCESS_CODE) config.printer.accessCode = env.BAMBUBOARD_PRINTER_ACCESS_CODE;
-  if (env.BAMBUBOARD_PRINTER_TYPE)      config.printer.type = env.BAMBUBOARD_PRINTER_TYPE;
-  if (env.BAMBUBOARD_PRINTER_NAME)      config.printer.name = env.BAMBUBOARD_PRINTER_NAME;
-  return config;
+const configKeys = {
+  BambuBoard_httpPort: ['BAMBUBOARD_HTTP_PORT', Number],
+  BambuBoard_tempSetting: ['BAMBUBOARD_TEMP_SETTING', String],
+  BambuBoard_displayFanPercentages: ['BAMBUBOARD_FAN_PERCENTAGES', value => value === 'true'],
+  BambuBoard_displayFanIcons: ['BAMBUBOARD_FAN_ICONS', value => value !== 'false'],
+  BambuBoard_logging: ['BAMBUBOARD_LOGGING', value => value === 'true'],
+};
+const printerKeys = {
+  url: ['BAMBUBOARD_PRINTER_URL', String],
+  port: ['BAMBUBOARD_PRINTER_PORT', String],
+  serialNumber: ['BAMBUBOARD_PRINTER_SN', String],
+  accessCode: ['BAMBUBOARD_PRINTER_ACCESS_CODE', String],
+  type: ['BAMBUBOARD_PRINTER_TYPE', String],
+  name: ['BAMBUBOARD_PRINTER_NAME', String],
+};
+const printerConnectionFields = ['url', 'port', 'serialNumber', 'accessCode'];
+const isPort = value => (typeof value === 'number' || typeof value === 'string' && /^\d+$/.test(value))
+  && Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 65535;
+const isString = value => typeof value === 'string';
+const isBoolean = value => typeof value === 'boolean';
+const preferenceTypes = {
+  BambuBoard_httpPort: isPort,
+  BambuBoard_tempSetting: isString,
+  BambuBoard_displayFanPercentages: isBoolean,
+  BambuBoard_displayFanIcons: isBoolean,
+  BambuBoard_logging: isBoolean,
+};
+const printerTypes = {
+  name: isString, url: isString, serialNumber: isString, accessCode: isString, type: isString,
+  port: value => value === '' || isPort(value),
+  model: value => value === null || isString(value),
+};
+function fieldsHaveExpectedTypes(fields, validators) {
+  return Object.entries(validators).every(([key, validate]) => !Object.hasOwn(fields, key) || validate(fields[key]));
+}
+function applyEnvOverrides(fields, keys, validators) {
+  const values = { ...fields };
+  for (const [key, [variable, parse]] of Object.entries(keys)) {
+    if (!process.env[variable]) continue;
+    const value = parse(process.env[variable]);
+    if (validators[key](value)) values[key] = value;
+  }
+  return values;
+}
+function preserveSavedEnvironmentFields(next, previous, saved, keys, explicitFields = []) {
+  const values = { ...next };
+  for (const [key, [variable]] of Object.entries(keys)) {
+    if (process.env[variable] && !explicitFields.includes(key) && next[key] === previous[key]) values[key] = saved[key];
+  }
+  return values;
 }
 
 function load() {
@@ -149,7 +186,10 @@ function load() {
     const decoded = JSON.parse(original.toString('utf8'));
     const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     if (!record(decoded) || (Object.hasOwn(decoded, 'printer') && !record(decoded.printer)) ||
-        (Object.hasOwn(decoded, 'cloudAuth') && decoded.cloudAuth !== null && !record(decoded.cloudAuth))) {
+        (Object.hasOwn(decoded, 'cloudAuth') && decoded.cloudAuth !== null && !record(decoded.cloudAuth)) ||
+        !fieldsHaveExpectedTypes(decoded, preferenceTypes) ||
+        !fieldsHaveExpectedTypes(decoded.printer || {}, printerTypes) ||
+        !fieldsHaveExpectedTypes(decoded.cloudAuth || {}, { enabled: isBoolean })) {
       throw new SyntaxError('Invalid config shape');
     }
     raw = decoded;
@@ -176,19 +216,29 @@ function load() {
     raw = migrated;
   }
 
-  const merged = {
+  savedConfig = {
     ...DEFAULTS,
     ...raw,
     cloudAuth: { ...DEFAULTS.cloudAuth, ...(raw.cloudAuth || {}) },
     printer: { ...DEFAULTS.printer, ...(raw.printer || {}) },
   };
-  return applyEnvOverrides(merged);
+  return {
+    ...applyEnvOverrides(savedConfig, configKeys, preferenceTypes),
+    printer: applyEnvOverrides(savedConfig.printer, printerKeys, printerTypes),
+  };
 }
 
-async function save(newConfig) {
+async function save(newConfig, previous, { savePrinterConnection = false } = {}) {
+  // Save explicit edits while keeping startup-only environment overrides out
+  // of the file when an unrelated setting or the detected model changes.
+  const stored = previous ? {
+    ...preserveSavedEnvironmentFields(newConfig, previous, savedConfig, configKeys),
+    printer: preserveSavedEnvironmentFields(newConfig.printer, previous.printer, savedConfig.printer, printerKeys,
+      savePrinterConnection ? printerConnectionFields : []),
+  } : newConfig;
   const temporary = `${CONFIG_PATH}.${randomUUID()}.tmp`;
   try {
-    await fsp.writeFile(temporary, JSON.stringify(newConfig, null, 2), PRIVATE_WRITE);
+    await fsp.writeFile(temporary, JSON.stringify(stored, null, 2), PRIVATE_WRITE);
     if (recoveryPending && !recoveryBackup) {
       const original = await fsp.readFile(CONFIG_PATH).catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -202,6 +252,7 @@ async function save(newConfig) {
       }
     }
     await fsp.rename(temporary, CONFIG_PATH);
+    savedConfig = stored;
     recoveryPending = false;
     recoveryBackup = null;
   } finally {

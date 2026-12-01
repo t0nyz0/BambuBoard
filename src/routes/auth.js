@@ -50,12 +50,27 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
       : 'Bambu did not accept this sign-in. Sign in again, or copy a fresh token from MakerWorld.';
     return failure('TOKEN_REJECTED', message, 401, { tryManual: true });
   }
-  function recordTokenRejection(error, revision) {
+  function credentialWasRejected(token) {
+    return credentialRejected || typeof token?.rejectedAt === 'string';
+  }
+  async function recordTokenRejection(error, revision) {
     if (error.code !== 'TOKEN_REJECTED' || revision !== accountRevision) return;
     credentialRejected = true;
     imageCache = { time: 0, data: null };
     profileCache = { time: 0, data: null };
-    connectionCheck = { ok: false, code: error.code, error: error.message, checkedAt: new Date().toISOString() };
+    const checkedAt = new Date().toISOString();
+    connectionCheck = { ok: false, code: error.code, error: error.message, checkedAt };
+    try {
+      await changeCredentials(null, async () => {
+        if (revision !== accountRevision) return;
+        const saved = await readToken();
+        if (saved?.accessToken && !saved.rejectedAt && !tokenIsExpired(saved.accessToken)) {
+          await writeTokenFile({ ...saved, rejectedAt: checkedAt });
+        }
+      });
+    } catch (e) {
+      log(`could not persist cloud sign-in status (${e.code || 'error'})`);
+    }
   }
   function report(res, error, action) {
     // Never include upstream bodies, tokens, cookies, email addresses or codes.
@@ -116,12 +131,15 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
     try { return JSON.parse(await fsp.readFile(TOKEN_PATH, 'utf-8')); }
     catch (_) { return null; }
   }
-  async function writeToken(t) {
+  async function writeTokenFile(t) {
     const temp = `${TOKEN_PATH}.${randomUUID()}.tmp`;
     try {
       await fsp.writeFile(temp, JSON.stringify(t, null, 2), { mode: 0o600, flag: 'wx' });
       await fsp.rename(temp, TOKEN_PATH);
     } finally { await fsp.rm(temp, { force: true }); }
+  }
+  async function writeToken(t) {
+    await writeTokenFile(t);
     resetCaches();
   }
   async function clearToken() {
@@ -165,14 +183,18 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
     if (!data?.uid) throw failure('INVALID_RESPONSE', 'Bambu did not return an account for this token. Copy the full token from a fresh MakerWorld sign-in.', 502);
   }
 
-  // Status: signed-in or not
-  router.get('/auth/status', async (req, res) => {
+  async function status() {
     const t = await readToken();
+    const enabled = cloudEnabled();
     const expired = tokenIsExpired(t?.accessToken);
-    const needsSignIn = cloudEnabled() && !!t?.accessToken && (credentialRejected || expired);
-    const connection = expired ? { ok: false, code: 'TOKEN_REJECTED', error: rejectedToken(true).message } : connectionCheck;
-    res.json({ enabled: cloudEnabled(), signedIn: cloudEnabled() && !!t?.accessToken && !needsSignIn, tokenSaved: !!t?.accessToken, needsSignIn, email: t?.email || null, connection });
-  });
+    const needsSignIn = enabled && !!t?.accessToken && (credentialWasRejected(t) || expired);
+    const lastRejection = { ok: false, code: 'TOKEN_REJECTED', error: rejectedToken(expired).message };
+    const connection = expired ? lastRejection : connectionCheck ||
+      (t?.rejectedAt ? { ...lastRejection, checkedAt: t.rejectedAt } : null);
+    return { enabled, signedIn: enabled && !!t?.accessToken && !needsSignIn, tokenSaved: !!t?.accessToken,
+      needsSignIn, email: t?.email || null, connection };
+  }
+  router.get('/auth/status', async (_req, res) => res.json(await status()));
 
   // Compatibility route for older clients. Setup uses /auth/status to show sign-in state.
   router.get('/auth/token', async (_req, res) => {
@@ -239,17 +261,27 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
 
   router.post('/auth/check', async (_req, res) => {
     const revision = accountRevision;
+    const sessionChanged = () => failure('SESSION_CHANGED', 'The saved account changed while checking. Check the new sign-in again.', 409);
     const t = await readToken();
     if (!cloudEnabled() || !t?.accessToken) return res.status(401).json({ ok: false, code: 'NOT_SIGNED_IN', error: 'Sign in to Bambu Cloud first.' });
     try {
       await probeToken(t.accessToken);
-      if (revision !== accountRevision) throw failure('SESSION_CHANGED', 'The saved account changed while checking. Check the new sign-in again.', 409);
-      credentialRejected = false;
-      connectionCheck = { ok: true, checkedAt: new Date().toISOString() };
-      res.json({ ok: true, ...connectionCheck });
+      const checked = await changeCredentials(null, async () => {
+        if (revision !== accountRevision) throw sessionChanged();
+        const saved = await readToken();
+        if (saved?.rejectedAt) {
+          delete saved.rejectedAt;
+          await writeTokenFile(saved);
+        }
+        credentialRejected = false;
+        connectionCheck = { ok: true, checkedAt: new Date().toISOString() };
+        return connectionCheck;
+      });
+      if (revision !== accountRevision) throw sessionChanged();
+      res.json(checked);
     } catch (e) {
-      if (revision !== accountRevision) return report(res, failure('SESSION_CHANGED', 'The saved account changed while checking. Check the new sign-in again.', 409), 'check-connection');
-      recordTokenRejection(e, revision);
+      await recordTokenRejection(e, revision);
+      if (revision !== accountRevision) return report(res, sessionChanged(), 'check-connection');
       connectionCheck = { ok: false, code: e.code, error: e.message, checkedAt: new Date().toISOString() };
       report(res, e, 'check-connection');
     }
@@ -307,14 +339,18 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
   // a placeholder when cloud auth is off / token missing.
   const IMAGE_CACHE_MS = 30_000; // 30s — the widget polls every 5s, no need to hit the API that often
 
+  function sendModelImage(res) {
+    return res.json({ ...imageCache.data, imageAgeMs: Math.max(0, Date.now() - imageCache.time) });
+  }
+
   router.get('/login-and-fetch-image', async (req, res) => {
     if (!cloudEnabled()) return res.json({ imageUrl: '/assets/plate.png' });
     const revision = accountRevision;
     const t = await readToken();
     if (!t?.accessToken) return res.json({ imageUrl: 'NOTENROLLED' });
-    if (credentialRejected || tokenIsExpired(t.accessToken)) return res.json({ imageUrl: '/assets/plate.png' });
+    if (credentialWasRejected(t) || tokenIsExpired(t.accessToken)) return res.json({ imageUrl: '/assets/plate.png' });
     const now = Date.now();
-    if (imageCache.data && (now - imageCache.time) < IMAGE_CACHE_MS) return res.json(imageCache.data);
+    if (imageCache.data && (now - imageCache.time) < IMAGE_CACHE_MS) return sendModelImage(res);
     try {
       const { data } = await requestCloud('https://api.bambulab.com/v1/user-service/my/tasks', {
         method: 'GET',
@@ -333,9 +369,9 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
       };
       if (revision !== accountRevision) return res.json({ imageUrl: '/assets/plate.png' });
       imageCache = { time: now, data: out };
-      res.json(out);
+      sendModelImage(res);
     } catch (e) {
-      recordTokenRejection(e, revision);
+      await recordTokenRejection(e, revision);
       log(`login-and-fetch-image error: ${e.message}`);
       res.json({ imageUrl: '/assets/plate.png' });
     }
@@ -349,7 +385,7 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
     if (!cloudEnabled()) return res.json({ enabled: false });
     const revision = accountRevision;
     const t = await readToken();
-    if (!t?.accessToken || credentialRejected || tokenIsExpired(t.accessToken)) return res.json({ enabled: true, signedIn: false });
+    if (!t?.accessToken || credentialWasRejected(t) || tokenIsExpired(t.accessToken)) return res.json({ enabled: true, signedIn: false });
     const now = Date.now();
     if (profileCache.data && (now - profileCache.time) < PROFILE_CACHE_MS) return res.json(profileCache.data);
     try {
@@ -379,13 +415,13 @@ function buildAuthRouter({ getConfig, saveConfig, paths, fetchCloud = (...args) 
       profileCache = { time: now, data: out };
       res.json(out);
     } catch (e) {
-      recordTokenRejection(e, revision);
+      await recordTokenRejection(e, revision);
       log(`profile-info error: ${e.message}`);
       res.json({ enabled: true, error: e.message });
     }
   });
 
-  return router;
+  return { router, status, stop: () => credentialWrites };
 }
 
 module.exports = { buildAuthRouter };

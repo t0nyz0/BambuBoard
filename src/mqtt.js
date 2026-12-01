@@ -1,6 +1,5 @@
 const mqtt = require('mqtt');
 const fs = require('fs');
-const path = require('path');
 const { printerTypeFromMqtt } = require('./lib/caps');
 const { mergePrint, reconnectJob, reuseJobId, createLayerClock } = require('./lib/printTelemetry');
 const { publicTelemetry } = require('./lib/cameraTelemetry');
@@ -12,24 +11,8 @@ const JOB_RECOVERY_GRACE_MS = 10_000;
 
 function nowLocal() { return new Date().toLocaleString(); }
 
-// Auto-update data/note.json with the current model name when it changes,
-// unless the user has manually overridden it (note has { manual: true }).
-let lastNoteModel = null;
-function autoUpdateNote(printObj, dataPath) {
-  try {
-    const notePath = path.join(path.dirname(dataPath), 'note.json');
-    const candidate = (printObj.subtask_name || printObj.task_name || printObj.gcode_file || '').toString().trim();
-    if (!candidate || candidate === lastNoteModel) return;
-    let current = {};
-    try { current = JSON.parse(fs.readFileSync(notePath, 'utf-8')); } catch (_) {}
-    if (current && current.manual) return; // user override; don't touch
-    const next = { text: candidate.replace(/\.(3mf|gcode\.3mf|gcode)$/i, ''), manual: false, updatedAt: Date.now() };
-    fs.writeFile(notePath, JSON.stringify(next), () => {});
-    lastNoteModel = candidate;
-  } catch (_) {}
-}
-
-function createPrinterClient({ printer, dataPath, log, onPrinterDetected, connectMqtt = mqtt.connect }) {
+function createPrinterClient({ printer, dataPath, log, onPrinterDetected, noteStore, connectMqtt = mqtt.connect }) {
+  let lastNoteModel;
   let client = null;
   let reconnectTimer = null;
   let refreshTimer = null;
@@ -230,7 +213,18 @@ function createPrinterClient({ printer, dataPath, log, onPrinterDetected, connec
               if (!committed) await fs.promises.rm(temp, { force: true });
             }
           }).catch(err => log(`Error writing data.json: ${err.code || 'unknown'}`));
-          if (!jobPending && !job.calibration) autoUpdateNote(printSnapshot, dataPath);
+          if (noteStore && !jobPending && !job.calibration) {
+            const value = printSnapshot.subtask_name || printSnapshot.task_name || printSnapshot.gcode_file;
+            const candidate = (typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '').replace(/\.(3mf|gcode\.3mf|gcode)$/i, '');
+            if (candidate && candidate !== lastNoteModel) {
+              lastNoteModel = candidate;
+              const retry = () => { if (lastNoteModel === candidate) lastNoteModel = undefined; };
+              noteStore.autoUpdate(candidate).then(updated => { if (!updated) retry(); }, err => {
+                retry();
+                log(`Error writing note.json: ${err.code || 'unknown'}`);
+              });
+            }
+          }
         } else if (['X1', 'X1C'].includes(detectedType || printer.type)) requestFullState();
       } catch (err) {
         log(`Parse error: ${err.message}`);

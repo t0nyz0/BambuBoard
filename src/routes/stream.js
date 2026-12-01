@@ -32,7 +32,11 @@ function buildStreamRouter({ app, paths, allowLocal = false, createEncoder, crea
   const send = (ws, message) => { try { if (ws?.readyState === 1) ws.send(JSON.stringify(message)); } catch (_) {} };
   function publish(lease) { send(lease.ws, { type: 'status', ...snapshot(lease) }); persist(); }
   function claim(options, ws) {
-    if (active) throw new StreamError('BUSY', 'A stream is already running or stopping. Stop it before starting another.');
+    if (active) {
+      const error = new StreamError('BUSY', 'A stream is already running or stopping. Stop it before starting another.');
+      if (active.state === 'stopping' && active.options.source === 'browser') error.retiringSessionId = active.id;
+      throw error;
+    }
     const lease = { id: randomUUID(), options, ws, createdAt: Date.now(), state: 'starting', attempt: 0, abort: new AbortController(), logs: [], encoder: null, error: null, cancelled: false };
     active = latest = lease; persist(true); return lease;
   }
@@ -168,7 +172,8 @@ function buildStreamRouter({ app, paths, allowLocal = false, createEncoder, crea
         }
         lease.encoder.write(data);
       } catch (error) {
-        send(ws, { type: 'error', code: error.code || 'CONTROL', message: error.code ? error.message : 'Stream settings could not be read.', retryable: false });
+        send(ws, { type: 'error', code: error.code || 'CONTROL', message: error.code ? error.message : 'Stream settings could not be read.',
+          retryable: false, retiringSessionId: error.retiringSessionId });
         ws.close(1008);
       }
     });

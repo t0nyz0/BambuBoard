@@ -46,7 +46,7 @@
   let active = false, inViewport = true;
   let statusTimer, frameTimer, statusRequest, statusRequestDeadline;
   let img = null;          // <img> element for MJPEG (image-camera printers)
-  let mjpegActive = false;
+  let mjpegRevision;
 
   function setOverlay(show, msg, kind = 'loading', hint = '') {
     if (show) {
@@ -95,30 +95,30 @@
   }
 
   // ---- MJPEG (image-camera printers) ----
-  function showMjpeg(url) {
-    if (mjpegActive) return; // already streaming; re-setting src restarts it
-    if (!img) {
-      img = document.createElement('img');
-      img.id = 'camImg';
-      img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000';
-      img.addEventListener('error', () => {
-        if (!mjpegActive) return;
-        teardownMjpeg();
-        setOverlay(true, 'Camera stream interrupted — retrying…', 'loading', lastHint || '');
-      });
-      stage.appendChild(img);
-    }
+  function showMjpeg(url, revision) {
+    if (img && mjpegRevision === revision) return;
+    teardownMjpeg();
+    const image = img = document.createElement('img');
+    mjpegRevision = revision;
+    image.id = 'camImg';
+    image.alt = 'Printer camera';
+    image.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000';
+    image.addEventListener('load', () => { if (img === image) setOverlay(false); });
+    image.addEventListener('error', () => {
+      if (img !== image) return;
+      teardownMjpeg();
+      setOverlay(true, 'Camera stream interrupted — retrying…', 'loading', lastHint || '');
+    });
+    stage.appendChild(image);
     canvas.style.display = 'none';
-    img.style.display = 'block';
-    img.src = url;
-    mjpegActive = true;
-    setOverlay(false);
+    image.src = url;
   }
   function teardownMjpeg() {
-    if (!mjpegActive) return;
-    mjpegActive = false;
+    if (!img) return;
     img.removeAttribute('src');
-    img.style.display = 'none';
+    img.remove();
+    img = null;
+    mjpegRevision = undefined;
     canvas.style.display = '';
   }
 
@@ -220,7 +220,10 @@
       relayState = 'idle';
       destroyPlayer();
       if (status.available) {
-        showMjpeg(status.mjpegUrl || '/api/printer/camera.mjpeg');
+        showMjpeg(status.mjpegUrl || '/api/printer/camera.mjpeg', status.revision);
+        if (status.state === 'streaming') setOverlay(false);
+        else if (status.state === 'reconnecting') setOverlay(true, 'Reconnecting camera…', 'loading', 'Waiting for a new camera frame.');
+        else setOverlay(true, 'Connecting to camera…', 'loading');
       } else {
         teardownMjpeg();
         setOverlay(true, 'Camera unavailable', 'error', status.hint || '');
@@ -272,7 +275,9 @@
       const status = await res.json();
       if (statusRequest === controller && !controller.signal.aborted) applyStatus(status, polledViewer);
     } catch (_) {
-      if (statusRequest === controller && !rtspAvailable && !mjpegActive) setOverlay(true, 'Waiting for server…', 'loading');
+      if (statusRequest === controller && !rtspAvailable && (!img || performance.now() - lastStatusAt >= STATUS_FRESH_MS)) {
+        setOverlay(true, 'Waiting for server…', 'loading');
+      }
     } finally {
       clearTimeout(deadline);
       if (statusRequest === controller) {

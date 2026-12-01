@@ -124,9 +124,11 @@
   function retry(ctx, error) {
     if (!current(ctx) || ctx.retryTimer) return;
     closeProducer(ctx);
-    if (!error.retryable || ctx.attempt >= delays.length) return finish(ctx, error.message || 'The stream could not recover. Check diagnostics before restarting.', error.code || 'CONNECTION');
+    const retiringOwnRelay = error.code === 'BUSY' && error.retiringSessionId && error.retiringSessionId === ctx.id;
+    if ((!error.retryable && !retiringOwnRelay) || ctx.attempt >= delays.length) return finish(ctx, error.message || 'The stream could not recover. Check diagnostics before restarting.', error.code || 'CONNECTION');
     const delay = delays[ctx.attempt++];
-    note(ctx, 'reconnecting', `${error.message || 'Connection interrupted.'} Retrying ${ctx.attempt} of ${delays.length}…`, error.code);
+    const explanation = retiringOwnRelay ? 'Waiting for the previous connection to close.' : error.message || 'Connection interrupted.';
+    note(ctx, 'reconnecting', `${explanation} Retrying ${ctx.attempt} of ${delays.length}…`, error.code);
     ctx.retryTimer = setTimeout(() => { ctx.retryTimer = null; if (current(ctx)) connect(ctx); }, delay);
   }
   function connect(ctx) {

@@ -34,6 +34,8 @@ async function checkLiveWidgetReuse(context, base) {
       const fetchNormally = window.fetch.bind(window);
       const timeout = AbortSignal.timeout.bind(AbortSignal);
       AbortSignal.timeout = ms => timeout(Math.min(ms, 300));
+      const setTimer = window.setTimeout.bind(window);
+      window.setTimeout = (fn, ms, ...args) => setTimer(fn, ms === 8000 && window.stalledPublicationFixture ? 450 : ms, ...args);
       window.fetch = (url, options) => {
         if (url !== window.stalledPublicationFixture) return fetchNormally(url, options);
         window.stalledPublicationFixture = null;
@@ -141,7 +143,8 @@ async function checkCalibrationWidgets(context, base, data, telemetry) {
   async function showCalibration(print, fetches) {
     await seed(print);
     await Promise.all([matches(info, '#printModelName', /^Calibrating$/), matches(progress, '#printStatus', /^Calibrating$/),
-      matches(notes, '#noteDisplay', /^Calibrating$/), model.locator('#modelImage').waitFor({ state: 'hidden' }),
+      // The backend fixture intentionally has no printer connection.
+      matches(notes, '#noteDisplay', /^Ordinary fixture footer$/), model.locator('#modelImage').waitFor({ state: 'hidden' }),
       ...widgetViewers.map(viewer => viewer.getByText('Calibrating', { exact: true }).waitFor())]);
     for (const selector of ['#printCurrentLayer', '#printRemaining', '#printETA']) assert.equal(await info.locator(selector).textContent(), '—');
     for (const viewer of widgetViewers) {
@@ -157,7 +160,7 @@ async function checkCalibrationWidgets(context, base, data, telemetry) {
     await seed(telemetry.print);
     await fs.writeFile(notePath, autoNote);
     await Promise.all([info, progress, model, ...previewPages].map(page => page.route(base + '/data.json', routeData)));
-    await model.route(base + '/login-and-fetch-image', route => route.fulfill({ json: { imageUrl: base + '/assets/logo-h2d.png' } }));
+    await model.route(base + '/login-and-fetch-image', route => route.fulfill({ json: { imageUrl: base + '/assets/logo-h2d.png', modelTitle: snapshot.print.subtask_name || snapshot.print.gcode_file, imageAgeMs: 0 } }));
     await live.route(base + '/api/obs/active', route => route.fulfill({ json: { slug: 'calibration-fixture', updatedAt: 1 } }));
     await live.route(base + '/api/obs/published', route => route.fulfill({ json: { resolution: { x: 640, y: 480 }, sources: [toolpathSource, scene] } }));
     for (const page of previewPages) page.on('request', request => {
@@ -674,7 +677,8 @@ async function checkAms3h(context, base, artifactDir) {
         assert.ok(rendered.every(result => result.layers > 0 && result.extrusionVertices > 0 && result.calls > 0 && result.alpha), JSON.stringify(rendered));
         await page.screenshot({ path: path.join(artifactDir, 'gcode-widget.png') });
       }
-      if (widget.slug !== 'camera' && widget.slug !== 'gcode-viz') assert.equal(await page.evaluate(() => window.jQuery?.fn.jquery), devDependencies.jquery);
+      if (widget.slug === 'model-image') assert.equal(await page.evaluate(() => window.jQuery), undefined, 'model image is intentionally independent of jQuery');
+      else if (widget.slug !== 'camera' && widget.slug !== 'gcode-viz') assert.equal(await page.evaluate(() => window.jQuery?.fn.jquery), devDependencies.jquery, widget.slug);
     }
     await checkTelemetryFreshness(context, base, telemetry);
     await checkAms3h(context, base, artifactDir);

@@ -29,6 +29,10 @@
         border: 0; display: block;
         transform-origin: top left;
       }
+      .nested-scene-content {
+        position: absolute; top: 0; left: 0;
+        overflow: hidden; transform-origin: top left;
+      }
       #live-msg {
         position: absolute; inset: 0; display: flex;
         align-items: center; justify-content: center; text-align: center;
@@ -41,7 +45,7 @@
   </head>
   <body>
     <div id="stage"></div>
-    <div id="live-msg">Loading scene…</div>
+    <div id="live-msg" role="status">Loading scene…</div>
     <script src="/assets/js/jsmpeg.min.js"></script>
     <script src="/js/browser-source-url.js"></script>
     <script src="/js/scene-content.js"></script>

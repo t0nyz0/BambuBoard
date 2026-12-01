@@ -14,9 +14,7 @@ let telemetryObjectMain;
 let calibration = '';
 let modelGeneration = 0;
 let lastFetchTime = 0; // Timestamp of the last fetch
-let lastNoteTime = 0; // Timestamp of the last note save
 const fetchInterval = 240000; // 4 minutes interval in milliseconds
-const noteInterval = 900000; // 10 minutes interval for note saving
 const fullServerURL = `${protocol}//${serverURL}:${serverPort}`;
 
 function updateUI(telemetryObject) {
@@ -74,13 +72,6 @@ function updateUI(telemetryObject) {
 
       const currentTime = new Date().getTime();
 
-      // Save note only when printing first starts or if it hasn't been updated recently
-      if (currentTime - lastNoteTime > noteInterval && telemetryObject.layer_num === 0 && currentState === "RUNNING") {
-        lastNoteTime = currentTime;
-        void saveNote(telemetryObject.subtask_name);
-      }
-
-      // Ensure saveNote and loginAndFetchImage only run every 4 minutes
       if (currentTime - lastFetchTime > fetchInterval) {
         lastFetchTime = currentTime;
         void loginAndFetchImage();
@@ -117,20 +108,6 @@ function log(logText) {
   }
 }
 
-async function saveNote(data) {
-  try {
-    const response = await fetch(fullServerURL + '/note', {
-        method: 'PUT',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ content: data })
-    });
-  } catch (error) {
-    console.error('Error:', error);
-  }
-}
-
 const sleep = (delay) => new Promise((resolve) => setTimeout(resolve, delay));
 
 function printName(print) {
@@ -164,10 +141,6 @@ async function executeTask() {
 
     if (telemetryObject != null && telemetryObject != "Incomplete") {
       if (telemetryObject.layer_num === 0 && currentState === "RUNNING" && printModelName === "") {
-        if (currentTime - lastNoteTime > noteInterval) {
-          lastNoteTime = currentTime;
-          void saveNote(telemetryObject.subtask_name);
-        }
         if (currentTime - lastFetchTime > fetchInterval) {
           lastFetchTime = currentTime;
           void loginAndFetchImage();

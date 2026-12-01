@@ -19,11 +19,14 @@
 // certs by default, so Bambu's self-signed TLS works out of the box.
 
 const fs = require('fs');
+const { randomUUID } = require('node:crypto');
 const { capsFor } = require('../lib/caps');
 const { sameOrigin } = require('../lib/requestOrigin');
 const { createRtspCamera, rtspReady } = require('../lib/rtspCamera');
+const { ChamberImageStream } = require('../lib/chamberImage');
+const { hasSavedAccessCode } = require('../lib/printerConnection');
 
-function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayOptions }) {
+function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayOptions, chamberOptions }) {
   // Grace window: keep a stream (ffmpeg / chamber socket) alive this long after
   // the last viewer leaves, so brief client gaps (reloads, OBS restarts) reuse
   // it instead of churning the printer's limited camera connection.
@@ -34,13 +37,16 @@ function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayO
   // stream (served as MJPEG). `cameraType` tells the widget which to use.
   function buildCameraStatus(printer) {
     const caps = capsFor(printer.type);
-    const hasCredentials = !!(printer.url && printer.accessCode);
+    const hasCredentials = !!(printer.url && hasSavedAccessCode(printer));
+    refreshChamber(printer);
     if (!caps.hasCameraRtsp) {
       return {
         available: hasCredentials,
         cameraType: 'image',
         relayReady: true, // MJPEG path is independent of FFmpeg
         mjpegUrl: '/api/printer/camera.mjpeg',
+        revision: chamber.revision,
+        state: hasCredentials ? chamber.stream?.state || 'idle' : 'unavailable',
         hint: hasCredentials ? null : 'Printer credentials not set — finish Setup first.',
       };
     }
@@ -122,15 +128,32 @@ function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayO
   // multipart/x-mixed-replace JPEG (which <img> renders natively). Same grace
   // period as the RTSP relay so brief client gaps don't churn the port-6000
   // connection. Independent of the FFmpeg relay.
-  const { ChamberImageStream } = require('../lib/chamberImage');
-  const chamber = { stream: null, clients: 0, grace: null, key: '' };
+  const chamber = { stream: null, clients: new Set(), grace: null, key: null, revision: null };
+
+  function closeChamberStream() {
+    clearTimeout(chamber.grace);
+    chamber.grace = null;
+    chamber.stream?.stop();
+    chamber.stream = null;
+    for (const client of chamber.clients) client.end();
+    chamber.clients.clear();
+  }
+
+  function refreshChamber(printer) {
+    const key = !capsFor(printer.type).hasCameraRtsp && printer.url && hasSavedAccessCode(printer)
+      ? JSON.stringify([printer.type, printer.url, printer.serialNumber, printer.accessCode]) : null;
+    if (key === chamber.key) return;
+    closeChamberStream();
+    chamber.key = key;
+    // A browser can retain the last JPEG after a graceful HTTP shutdown.
+    // A fresh router must never reuse the previous process's camera revision.
+    chamber.revision = randomUUID();
+  }
 
   function ensureChamberStream(printer) {
-    const key = `${printer.url}|${printer.accessCode}`;
-    if (chamber.stream && chamber.key !== key) { chamber.stream.stop(); chamber.stream = null; }
+    refreshChamber(printer);
     if (!chamber.stream) {
-      chamber.key = key;
-      chamber.stream = new ChamberImageStream({ host: printer.url, accessCode: printer.accessCode });
+      chamber.stream = new ChamberImageStream({ ...chamberOptions, host: printer.url, accessCode: printer.accessCode });
       chamber.stream.on('error', () => {}); // reconnects internally; don't crash
       chamber.stream.start();
     }
@@ -139,10 +162,11 @@ function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayO
 
   app.get('/api/printer/camera.mjpeg', (req, res) => {
     const printer = getConfig().printer || {};
+    refreshChamber(printer);
     if (capsFor(printer.type).hasCameraRtsp) {
       return res.status(404).json({ error: 'This printer uses RTSP; connect to the WebSocket relay instead.' });
     }
-    if (!printer.url || !printer.accessCode) {
+    if (!chamber.key) {
       return res.status(503).json({ error: 'Printer credentials not set.' });
     }
     const BOUNDARY = 'bambuframe';
@@ -153,13 +177,14 @@ function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayO
       Pragma: 'no-cache',
       Connection: 'close',
     });
+    res.flushHeaders();
 
     if (chamber.grace) { clearTimeout(chamber.grace); chamber.grace = null; }
     const stream = ensureChamberStream(printer);
-    chamber.clients += 1;
+    chamber.clients.add(res);
 
     const onFrame = (jpeg) => {
-      if (res.writableEnded) return;
+      if (res.writableEnded || res.writableNeedDrain) return;
       res.write(`--${BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`);
       res.write(jpeg);
       res.write('\r\n');
@@ -167,14 +192,14 @@ function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayO
     if (stream.lastFrame) onFrame(stream.lastFrame); // paint immediately
     stream.on('frame', onFrame);
 
-    req.on('close', () => {
+    res.once('close', () => {
       stream.removeListener('frame', onFrame);
-      chamber.clients -= 1;
-      if (chamber.clients <= 0 && !chamber.grace) {
+      if (!chamber.clients.delete(res)) return;
+      if (!chamber.clients.size && !chamber.grace) {
         chamber.grace = setTimeout(() => {
           chamber.grace = null;
-          if (chamber.clients <= 0 && chamber.stream) { chamber.stream.stop(); chamber.stream = null; }
-        }, GRACE_MS);
+          if (!chamber.clients.size) closeChamberStream();
+        }, GRACE_MS).unref();
       }
     });
   });
@@ -212,8 +237,7 @@ function buildVideoRouter({ app, getConfig, dataPath, getCameraTelemetry, relayO
   console.log('[bambuboard] RTSP video relay ready at ws://*/api/printer/video');
   return {
     stop() {
-      clearTimeout(chamber.grace);
-      chamber.stream?.stop();
+      closeChamberStream();
       return relay.stop();
     },
     forceStop: relay.forceStop,

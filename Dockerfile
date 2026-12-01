@@ -1,9 +1,10 @@
 FROM node:24-alpine3.24 AS system-packages
 
-# CI refreshes this stage against the current Alpine package repositories.
+# Release builds refresh all layers and scan the exported platform images.
 # SwiftShader supplies WebGL on NAS/server hosts without a usable GPU.
 RUN apk upgrade --no-cache \
-    && apk add --no-cache ffmpeg chromium chromium-swiftshader ca-certificates 'glib>=2.88.4-r0'
+    && apk add --no-cache ffmpeg chromium chromium-swiftshader ca-certificates \
+       'glib>=2.88.4-r0' 'libxml2>=2.13.9-r5' 'libexpat>=2.11.0-r0'
 
 FROM system-packages
 

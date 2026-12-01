@@ -55,6 +55,14 @@
   outline: 1px dashed transparent;
   transition: outline-color 100ms;
 }
+.nested-scene-content {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  transform-origin: top left;
+}
+.nested-scene-layer { position: absolute; }
 .scene-item:hover { outline-color: rgba(255,255,255,.25); }
 .scene-item.selected { outline: 2px solid var(--color-accent); }
 .scene-item.locked .move-handle { cursor: default; }
