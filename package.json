@@ -40,7 +40,7 @@
     "gcode-preview": "2.18.0",
     "jquery": "4.1.0",
     "lil-gui": "0.21.0",
-    "mqtt-packet": "9.0.2",
+    "mqtt-packet": "10.0.0",
     "playwright": "1.65.1",
     "three": "0.187.0"
   },
