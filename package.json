@@ -36,7 +36,7 @@
     "npm": ">=11"
   },
   "devDependencies": {
-    "@axe-core/playwright": "4.14.0",
+    "@axe-core/playwright": "4.14.1",
     "gcode-preview": "2.18.0",
     "jquery": "4.1.0",
     "lil-gui": "0.21.0",
